@@ -242,3 +242,9 @@ pub fn play_file(
     drop(stream);
     Ok(())
 }
+
+pub mod downloads;
+pub mod dsp;
+pub mod engine;
+pub mod resolver;
+pub mod ytdlp;

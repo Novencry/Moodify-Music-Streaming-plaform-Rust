@@ -73,6 +73,26 @@ YouTube (C++ enum could hold them, writes only ever produce 0/1).
 | tst_playbackqueue, tst_playhistory, tst_fuzz (history parts) | moodify-core | **done (Phase 1, automated)** |
 | tst_fuzz (yt-dlp search JSON, lyrics matcher, cache-cycle helpers) | moodify-audio / moodify-clients | deferred to Phases 3–4 with their parsers |
 | tst_locallibrary, tst_securetokenstore, tst_backup, tst_userprofile | moodify-storage | not started (Phase 2) |
-| tst_dspengine, tst_streamfirst, tst_ytdlpquality, tst_cachecycle, tst_downloads, tst_bundledtools | moodify-audio | not started (Phase 3; spike proves the threading scenario only) |
+| tst_dspengine, tst_streamfirst, tst_ytdlpquality, tst_cachecycle, tst_downloads, tst_bundledtools | moodify-audio | **done (Phase 3, automated)** — see below |
+
+## Phase 3 — audio engine + resolver (2026-12-15)
+
+| Item | Evidence | Label |
+|---|---|---|
+| DSP: 10-band peaking EQ (exact RBJ coefficients from `DspEngine.cpp`), preamp/gain smoothing (×0.5/chunk), crossfade fades, mix gating (EQ-off/system-EQ/bit-perfect) | `moodify-audio::dsp`; unit tests incl. measured boost/cut RMS | automated |
+| Engine: symphonia decode thread → ring buffer → cpal callback (try-lock only, atomics), generation-tagged events/`framesPlayed(-1)` semantics | `moodify-audio::engine`; `tst_dspengine` stall scenario ported and passing on the real output device (≥900 ms fed during a 1500 ms caller block, drained finish ≥2.9 s of a 3 s tone) | automated (checked against hardware) |
+| ffmpeg pipe route for pitch/spatial/loudnorm with verbatim `Player_dsp.cpp` argv/filter strings | `build_ffmpeg_args` asserted in tests; stream URLs take this route (local files symphonia) | automated (args) / code only (live pitch path) |
+| yt-dlp: discovery order (env → managed tools → PATH → WinGet/Scoop/Choco/app-dir → WinGet Packages), `-g` stream (30 s), download args + sponsor-block, search (`--flat-playlist --dump-single-json`) | `moodify-audio::ytdlp`; `tst_bundledtools`, `tst_streamfirst`, search-JSON + fuzz cases ported | automated |
+| Quality tiers + adaptive bandwidth EMA, cache naming `<id>.q<tier>.<ext>`, tier-aware pick, 800 MiB/all-played cycle | pure helpers; `tst_ytdlpquality` + `tst_cachecycle` ported | automated |
+| Resolver chain: local → cache → `.arch` trait → yt-dlp stream → download; offline gate | `moodify-audio::resolver::Resolver` (live yt-dlp paths compile; covered indirectly by download-manager tests with local files) | code only (live stream/download) |
+| Spotify matching: page parse, `artist - title audio` search, length tolerance max(15 s, 10%), `spotify-matches.json` remember/purge/reject (cap 5) | pure store logic + page parser tests; live page fetch compiles via reqwest | automated (pure) / code only (live fetch) |
+| Failure policy: skip while playing (<5), stop at 5 / repeat-one / end-of-queue, retry-load while paused | `FailurePolicy`; sequenced unit tests | automated |
+| Prefetch next 3 (upcoming indices), DownloadManager semantics (sync local record, dedupe, cache-only file deletion, upsert) | `PrefetchHandle`, `downloads` vs `DownloadStore` trait (rusqlite impl lands Phase 2); `tst_downloads` ported against in-memory store | automated |
+| Gate | fmt/clippy `-D warnings`/workspace tests (62 total) green | automated |
+
+Deviations: loudnorm/pitch/spatial stay on the ffmpeg graph exactly as in
+C++ (pure-Rust replacements would not be bit-comparable); the in-process
+DSP covers EQ/gain/crossfade like `DspEngine::pump`. The Phase 0 spike's
+preload `play_file` API remains in `moodify-audio` for the spike binary.
 | tst_lyrics, tst_radio, tst_radiobrowser, tst_releaseradar, tst_personalization, tst_ai, tst_aiclient, tst_djsession, tst_podcasts, tst_notifications, tst_spotifymatches, tst_searchartists, tst_searchparse, tst_localimport, tst_tags, tst_listeningstats | moodify-clients / core | not started (Phase 4) |
 | tst_appcontext, tst_accessibility, tst_toggletab, tst_dropdown | moodify-ui | not started (Phase 5; AccessKit smoke in spike only) |

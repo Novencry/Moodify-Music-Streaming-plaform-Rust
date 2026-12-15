@@ -6,6 +6,9 @@ license = "MIT"
 description = "cpal output, symphonia decode, DSP chain, yt-dlp resolver"
 
 [dependencies]
+moodify-core = { path = "../moodify-core" }
 cpal = "=0.16.0"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+serde_json = "1"
 symphonia = { version = "0.5", features = ["all"] }
 thiserror = "2"
