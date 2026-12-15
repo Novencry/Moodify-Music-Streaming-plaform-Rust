@@ -51,11 +51,27 @@ evidence, labelled as the C++ changelog does:
 No BLOCKER found in Phase 0: every load-bearing widget is either built-in
 or in the locked custom list.
 
+## Phase 1 — pure core (2026-12-15)
+
+| Item | Evidence | Label |
+|---|---|---|
+| Track model + variant classification (`src/data/Track`) | `moodify-core::track` incl. manual regex-free port of `computeVariant`/`originalTrackTitle`/`isOfficialLabelTrack`/`defaultCoverKey`; 5 unit tests (incl. the C++ `\bremaster\b` non-match quirk) | automated |
+| PlaybackQueue (shuffle bag, history, move/remove remapping, RepeatMode persisted ints) | `moodify-core::queue`; all 16 `tst_playbackqueue` cases ported + move/insertNext/200-cap extras — 18 tests | automated |
+| PlayHistoryStore JSON (60-cap, stream-URL-only localFile) | `moodify-core::history`; round-trip/skip/cap/malformed/file cases from `tst_playhistory` | automated |
+| PlaybackSessionStore JSON (index remap, clamps, 1000-cap) | `moodify-core::session`; session cases from `tst_playhistory` | automated |
+| Fuzz tolerance (history parser) | seeded random-bytes/JSON + bit-mutation suites from `tst_fuzz` (play-history parts); yt-dlp/lyrics/cache-cycle parts deferred to Phases 3–4 with their parsers | automated |
+| Gate | `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace` (35 core tests), build — all exit 0 | automated |
+
+Deviations logged: colour placeholders use FNV-1a instead of Qt `qHash`
+(display-only, never persisted); unknown `TrackSource` ints collapse to
+YouTube (C++ enum could hold them, writes only ever produce 0/1).
+
 ## Test-suite port tracking (Phase 1+)
 
 | C++ suite | Rust home | Status |
 |---|---|---|
-| tst_playbackqueue, tst_playhistory, tst_fuzz | moodify-core | not started (Phase 1) |
+| tst_playbackqueue, tst_playhistory, tst_fuzz (history parts) | moodify-core | **done (Phase 1, automated)** |
+| tst_fuzz (yt-dlp search JSON, lyrics matcher, cache-cycle helpers) | moodify-audio / moodify-clients | deferred to Phases 3–4 with their parsers |
 | tst_locallibrary, tst_securetokenstore, tst_backup, tst_userprofile | moodify-storage | not started (Phase 2) |
 | tst_dspengine, tst_streamfirst, tst_ytdlpquality, tst_cachecycle, tst_downloads, tst_bundledtools | moodify-audio | not started (Phase 3; spike proves the threading scenario only) |
 | tst_lyrics, tst_radio, tst_radiobrowser, tst_releaseradar, tst_personalization, tst_ai, tst_aiclient, tst_djsession, tst_podcasts, tst_notifications, tst_spotifymatches, tst_searchartists, tst_searchparse, tst_localimport, tst_tags, tst_listeningstats | moodify-clients / core | not started (Phase 4) |

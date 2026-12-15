@@ -6,4 +6,5 @@ license = "MIT"
 description = "Pure Moodify core: Track model, PlaybackQueue, history logic"
 
 [dependencies]
-# serde arrives with the Track model in Phase 1.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
