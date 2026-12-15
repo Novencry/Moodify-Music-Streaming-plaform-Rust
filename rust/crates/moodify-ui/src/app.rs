@@ -28,7 +28,7 @@ use moodify_storage::{ListeningStats, LocalLibrary, LocalPlaylist, SettingsStore
 use rust_glass::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -40,7 +40,16 @@ pub enum Page {
     Library,
     Playlist,
     Liked,
+    Charts,
+    Podcasts,
+    Radio,
+    Wrapped,
+    Profile,
+    Equalizer,
     Settings,
+    Artist,
+    Fullscreen,
+    Notifications,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -64,6 +73,11 @@ pub(crate) struct LibrarySnapshotData {
     pub liked: Vec<Track>,
     pub by_playlist: HashMap<i32, Vec<Track>>,
     pub top_tracks: Vec<TopTrack>,
+    pub top_artists: Vec<moodify_storage::TopArtist>,
+    pub total_plays: i32,
+    pub total_listened_sec: i32,
+    pub podcast_subscriptions: Vec<moodify_storage::PodcastSubscription>,
+    pub podcast_episodes: HashMap<String, Vec<moodify_storage::PodcastEpisode>>,
 }
 
 pub(crate) enum AppEvent {
@@ -94,6 +108,18 @@ pub(crate) enum AppEvent {
     UpdateChecked(Result<Option<ReleaseUpdate>, String>),
     UpdateDownloaded(Result<PathBuf, String>),
     DiscordAuthDone(Result<String, String>),
+    ChartsLoaded(Vec<Track>),
+    PodcastFeedFetched {
+        url: String,
+        feed: Result<moodify_clients::podcasts::PodcastFeed, String>,
+    },
+    RadioBuilt(Vec<Track>),
+    ArchModulesChanged,
+    ArchImportDone(Result<(), String>),
+    LocalImportDone {
+        name: String,
+        count: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +128,7 @@ pub(crate) enum RowAction {
     PlayNext(Track),
     AddToQueue(Track),
     ToggleLike(Track),
+    GoToArtist(String),
     RemoveFromPlaylist { track: Track, playlist_id: i32 },
     Download(Track),
 }
@@ -225,6 +252,32 @@ pub struct MoodifyApp {
 
     pub(crate) share_import_text: String,
     pub(crate) pending_notification_id: Option<String>,
+
+    // Phase 7: .arch modules, i18n, extra pages.
+    pub(crate) arch: Arc<moodify_clients::arch::ArchModuleManager>,
+    pub(crate) arch_modules: Vec<moodify_clients::arch::ArchModuleInfo>,
+    pub(crate) arch_import_path: String,
+    pub(crate) locale_code: String,
+    pub(crate) charts_tracks: Vec<Track>,
+    pub(crate) charts_loading: bool,
+    pub(crate) charts_country_input: String,
+    pub(crate) podcast_subscriptions: Vec<moodify_storage::PodcastSubscription>,
+    pub(crate) podcast_episodes: HashMap<String, Vec<moodify_storage::PodcastEpisode>>,
+    pub(crate) podcast_url_input: String,
+    pub(crate) podcast_loading: bool,
+    pub(crate) radio_tracks: Vec<Track>,
+    pub(crate) radio_loading: bool,
+    pub(crate) top_artists_cache: Vec<moodify_storage::TopArtist>,
+    pub(crate) stats_total_plays: i32,
+    pub(crate) stats_total_listened_sec: i32,
+    pub(crate) profile: moodify_storage::UserProfile,
+    pub(crate) profile_name_input: String,
+    pub(crate) profile_bio_input: String,
+    pub(crate) profile_avatar_path_input: String,
+    pub(crate) artist_name: String,
+    pub(crate) page_before_fullscreen: Page,
+    pub(crate) notifications: moodify_clients::notifications::NotificationStore,
+    pub(crate) local_import_path: String,
 }
 
 pub(crate) fn format_time_ms(ms: i64) -> String {
@@ -366,11 +419,26 @@ fn load_snapshot(library: &LocalLibrary, stats: &ListeningStats) -> LibrarySnaps
         by_playlist.insert(playlist.id, library.tracks(playlist.id));
     }
     let top_tracks = stats.top_tracks(10, 0);
+    let top_artists = stats.top_artists(10, 0);
+    let podcast_subscriptions = library.podcast_subscriptions();
+    let mut podcast_episodes: HashMap<String, Vec<moodify_storage::PodcastEpisode>> =
+        HashMap::new();
+    for subscription in &podcast_subscriptions {
+        podcast_episodes.insert(
+            subscription.feed_url.clone(),
+            library.podcast_episodes(&subscription.feed_url),
+        );
+    }
     LibrarySnapshotData {
         playlists,
         liked,
         by_playlist,
         top_tracks,
+        top_artists,
+        total_plays: stats.total_plays(0),
+        total_listened_sec: stats.total_listened_sec(0),
+        podcast_subscriptions,
+        podcast_episodes,
     }
 }
 
@@ -452,6 +520,23 @@ impl MoodifyApp {
         let discord_account = settings
             .get_string("discord/accountName")
             .unwrap_or_default();
+        let arch = moodify_clients::arch::ArchModuleManager::shared(
+            data_dir.join("modules"),
+            settings.clone(),
+        );
+        let arch_modules = arch.modules();
+        let locale_code = crate::i18n::resolve_locale(
+            &settings.get_string("moodify/language").unwrap_or_default(),
+        );
+        let charts_country_input = settings
+            .get_string("moodify/charts/country")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "US".to_string());
+        let notifications =
+            moodify_clients::notifications::NotificationStore::new(settings.clone());
+        let profile = moodify_storage::UserProfile::new(data_dir.join("profile.json"));
+        let profile_name_input = profile.local_name().to_string();
+        let profile_bio_input = profile.bio().to_string();
 
         MoodifyApp {
             data_dir,
@@ -552,6 +637,30 @@ impl MoodifyApp {
             pending_install: false,
             share_import_text: String::new(),
             pending_notification_id: None,
+            arch,
+            arch_modules,
+            arch_import_path: String::new(),
+            locale_code,
+            charts_tracks: Vec::new(),
+            charts_loading: false,
+            charts_country_input,
+            podcast_subscriptions: Vec::new(),
+            podcast_episodes: HashMap::new(),
+            podcast_url_input: String::new(),
+            podcast_loading: false,
+            radio_tracks: Vec::new(),
+            radio_loading: false,
+            top_artists_cache: Vec::new(),
+            stats_total_plays: 0,
+            stats_total_listened_sec: 0,
+            profile,
+            profile_name_input,
+            profile_bio_input,
+            profile_avatar_path_input: String::new(),
+            artist_name: String::new(),
+            page_before_fullscreen: Page::Home,
+            notifications,
+            local_import_path: String::new(),
         }
     }
 
@@ -725,12 +834,18 @@ impl MoodifyApp {
         });
     }
 
+    fn arch_provider(&self) -> Arc<dyn moodify_audio::resolver::ArchProvider> {
+        let arch: Arc<dyn moodify_audio::resolver::ArchProvider> = self.arch.clone();
+        arch
+    }
+
     fn spawn_resolve(&self, track: Track, generation: u16) {
         let Some(runtime) = &self.runtime else {
             return;
         };
         let quality_index = self.quality_index;
         let offline_only = self.offline_only;
+        let arch = self.arch_provider();
         let tx = self.tx.clone();
         let pending = self.pending.clone();
         pending.fetch_add(1, Ordering::Relaxed);
@@ -739,6 +854,7 @@ impl MoodifyApp {
                 let resolver = Resolver {
                     quality_index,
                     offline_only,
+                    arch: Some(arch),
                     ..Resolver::default()
                 };
                 resolver.resolve(&track).map_err(|e| e.to_string())
@@ -762,12 +878,14 @@ impl MoodifyApp {
             return;
         }
         let quality_index = self.quality_index;
+        let arch = self.arch_provider();
         let pending = self.pending.clone();
         pending.fetch_add(1, Ordering::Relaxed);
         runtime.spawn(async move {
             let _ = tokio::task::spawn_blocking(move || {
                 let resolver = Resolver {
                     quality_index,
+                    arch: Some(arch),
                     ..Resolver::default()
                 };
                 for track in &upcoming {
@@ -804,16 +922,13 @@ impl MoodifyApp {
         };
         let artist = track.artist.clone();
         let title = track.title.clone();
+        let mut providers = moodify_clients::lyrics::default_providers();
+        providers.extend(self.arch.lyrics_providers());
         let tx = self.tx.clone();
         let pending = self.pending.clone();
         pending.fetch_add(1, Ordering::Relaxed);
         runtime.spawn(async move {
-            let hit = race_lyrics(
-                moodify_clients::lyrics::default_providers(),
-                query,
-                &HashSet::new(),
-            )
-            .await;
+            let hit = race_lyrics(providers, query, &HashSet::new()).await;
             let _ = tx.send(AppEvent::LyricsLoaded {
                 key,
                 artist,
@@ -869,6 +984,7 @@ impl MoodifyApp {
         };
         let title = format!("{} — {}", track.artist, track.title);
         let quality_index = self.quality_index;
+        let arch = self.arch_provider();
         let tx = self.tx.clone();
         let pending = self.pending.clone();
         pending.fetch_add(1, Ordering::Relaxed);
@@ -876,6 +992,7 @@ impl MoodifyApp {
             let result = tokio::task::spawn_blocking(move || {
                 let resolver = Resolver {
                     quality_index,
+                    arch: Some(arch),
                     ..Resolver::default()
                 };
                 resolver
@@ -1276,6 +1393,7 @@ impl MoodifyApp {
                 self.save_session_async();
             }
             RowAction::ToggleLike(track) => self.toggle_like(track),
+            RowAction::GoToArtist(name) => self.open_artist(name),
             RowAction::RemoveFromPlaylist {
                 track,
                 playlist_id: pid,
@@ -1365,6 +1483,11 @@ impl MoodifyApp {
                     self.refresh_liked_keys();
                     self.tracks_by_playlist = snap.by_playlist;
                     self.top_tracks_cache = snap.top_tracks;
+                    self.top_artists_cache = snap.top_artists;
+                    self.stats_total_plays = snap.total_plays;
+                    self.stats_total_listened_sec = snap.total_listened_sec;
+                    self.podcast_subscriptions = snap.podcast_subscriptions;
+                    self.podcast_episodes = snap.podcast_episodes;
                     self.library_loaded = true;
                     self.spawn_diagnostics_flush();
                 }
@@ -1446,6 +1569,7 @@ impl MoodifyApp {
                     self.update_busy = false;
                     match result {
                         Ok(Some(release)) => {
+                            self.notifications.add_update_notification(&release.tag);
                             self.update_status = format!(
                                 "Update available: {} — download it from Settings.",
                                 release.tag
@@ -1488,6 +1612,61 @@ impl MoodifyApp {
                             self.update_status = format!("Update download failed: {err}");
                             self.toast(format!("Update download failed: {err}"));
                         }
+                    }
+                }
+                AppEvent::ChartsLoaded(tracks) => {
+                    self.charts_loading = false;
+                    if tracks.is_empty() {
+                        self.toast("No chart tracks could be loaded right now");
+                    }
+                    self.charts_tracks = tracks;
+                }
+                AppEvent::PodcastFeedFetched { url, feed } => {
+                    self.podcast_loading = false;
+                    match feed {
+                        Ok(feed) => {
+                            let title = feed.title.clone();
+                            let count = feed.episodes.len();
+                            let artwork = feed.artwork_url.clone();
+                            let mut episodes = feed.episodes;
+                            for episode in &mut episodes {
+                                episode.feed_url = url.clone();
+                            }
+                            let url_for_write = url.clone();
+                            let toast_title = title.clone();
+                            self.spawn_library_write(move |library| {
+                                library.add_podcast_subscription(&url_for_write, &title, &artwork);
+                                library.upsert_podcast_episodes(&url_for_write, &episodes);
+                                library.touch_podcast_checked(
+                                    &url_for_write,
+                                    moodify_storage::library::now_secs(),
+                                );
+                            });
+                            self.toast(format!("Subscribed to {toast_title} ({count} episodes)"));
+                        }
+                        Err(err) => self.toast(format!("Could not load podcast feed: {err}")),
+                    }
+                }
+                AppEvent::RadioBuilt(tracks) => {
+                    self.radio_loading = false;
+                    if tracks.is_empty() {
+                        self.toast("Not enough library songs to build radio yet");
+                    } else {
+                        self.radio_tracks = tracks.clone();
+                        self.play_context(tracks, 0);
+                    }
+                }
+                AppEvent::ArchModulesChanged => {
+                    self.arch_modules = self.arch.modules();
+                }
+                AppEvent::LocalImportDone { name, count } => {
+                    self.toast(format!("Imported {count} songs from {name}"));
+                }
+                AppEvent::ArchImportDone(result) => {
+                    self.arch_modules = self.arch.modules();
+                    match result {
+                        Ok(()) => self.toast("Module imported"),
+                        Err(err) => self.toast(format!("Module import failed: {err}")),
                     }
                 }
                 AppEvent::DiscordAuthDone(result) => match result {
@@ -1586,6 +1765,7 @@ impl MoodifyApp {
             } else if arg.starts_with("discord-") && arg.contains(":/authorize/callback") {
                 self.handle_discord_callback(&arg);
             } else if let Some(id) = crate::platform::notification_id_from_launch_argument(&arg) {
+                self.notifications.mark_read(&id);
                 self.pending_notification_id = Some(id.clone());
                 self.toast(format!("Opening notification: {id}"));
             }
@@ -1615,6 +1795,250 @@ impl MoodifyApp {
             }
             Err(err) => self.toast(format!("Could not open share link: {err}")),
         }
+    }
+
+    pub(crate) fn tr(&self, source: &str) -> String {
+        crate::i18n::translate(&self.locale_code, source)
+    }
+
+    pub(crate) fn set_language(&mut self, setting_code: &str) {
+        self.settings.set_string("moodify/language", setting_code);
+        self.locale_code = crate::i18n::resolve_locale(setting_code);
+    }
+
+    pub(crate) fn open_artist(&mut self, name: String) {
+        self.artist_name = name;
+        let nav = self.nav_selected;
+        self.set_page(Page::Artist, nav);
+    }
+
+    pub(crate) fn artist_tracks(&self) -> Vec<Track> {
+        let wanted = self.artist_name.trim().to_lowercase();
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        let mut consider = |tracks: &[Track]| {
+            for track in tracks {
+                if track.artist.trim().to_lowercase() == wanted
+                    && seen.insert(track_dedupe_key(track))
+                {
+                    out.push(track.clone());
+                }
+            }
+        };
+        consider(&self.liked_tracks);
+        for tracks in self.tracks_by_playlist.values() {
+            consider(tracks);
+        }
+        consider(&self.history);
+        let top: Vec<Track> = self
+            .top_tracks_cache
+            .iter()
+            .map(|top| top.track.clone())
+            .collect();
+        consider(&top);
+        consider(&self.charts_tracks);
+        consider(&self.radio_tracks);
+        out
+    }
+
+    pub(crate) fn spawn_charts_load(&mut self) {
+        let Some(runtime) = &self.runtime else {
+            self.toast("Background tasks unavailable");
+            return;
+        };
+        let country = self.charts_country_input.trim().to_string();
+        self.settings.set_string("moodify/charts/country", &country);
+        self.charts_loading = true;
+        let tx = self.tx.clone();
+        let pending = self.pending.clone();
+        pending.fetch_add(1, Ordering::Relaxed);
+        runtime.spawn(async move {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .unwrap_or_default();
+            let mut tracks = Vec::new();
+            if let Ok(response) = client
+                .get(moodify_clients::charts::itunes_chart_url(&country))
+                .header("User-Agent", "Moodify/0.2")
+                .send()
+                .await
+            {
+                if let Ok(bytes) = response.bytes().await {
+                    tracks = moodify_clients::charts::parse_itunes_chart(&bytes);
+                }
+            }
+            if tracks.is_empty() {
+                if let Ok(response) = client
+                    .get(moodify_clients::charts::DEEZER_CHART_URL)
+                    .send()
+                    .await
+                {
+                    if let Ok(bytes) = response.bytes().await {
+                        tracks = moodify_clients::charts::parse_deezer_chart(&bytes);
+                    }
+                }
+            }
+            for track in &mut tracks {
+                track.ensure_display_data();
+            }
+            let _ = tx.send(AppEvent::ChartsLoaded(tracks));
+            pending.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+
+    pub(crate) fn spawn_podcast_fetch(&mut self, url: String) {
+        let Some(runtime) = &self.runtime else {
+            self.toast("Background tasks unavailable");
+            return;
+        };
+        self.podcast_loading = true;
+        let tx = self.tx.clone();
+        let pending = self.pending.clone();
+        pending.fetch_add(1, Ordering::Relaxed);
+        runtime.spawn(async move {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .build()
+                .unwrap_or_default();
+            let feed = moodify_clients::podcasts::fetch_feed(&client, &url).await;
+            let _ = tx.send(AppEvent::PodcastFeedFetched { url, feed });
+            pending.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+
+    pub(crate) fn spawn_radio_build(&mut self) {
+        let Some(runtime) = &self.runtime else {
+            self.toast("Background tasks unavailable");
+            return;
+        };
+        let mut candidates: Vec<Track> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut consider = |tracks: &[Track]| {
+            for track in tracks {
+                if seen.insert(track_dedupe_key(track)) {
+                    candidates.push(track.clone());
+                }
+            }
+        };
+        consider(&self.liked_tracks.clone());
+        let playlist_tracks: Vec<Track> = self
+            .tracks_by_playlist
+            .values()
+            .flat_map(|tracks| tracks.iter().cloned())
+            .collect();
+        consider(&playlist_tracks);
+        consider(&self.history.clone());
+        let Some(seed) = self
+            .current_track()
+            .or_else(|| self.top_tracks_cache.first().map(|top| top.track.clone()))
+            .or_else(|| candidates.first().cloned())
+        else {
+            self.toast("Play something or like a song first, then build radio from your library");
+            return;
+        };
+        let liked_keys = self.liked_keys.clone();
+        let offline_only = self.offline_only;
+        let library = self.library.clone();
+        let stats = self.stats.clone();
+        let tx = self.tx.clone();
+        let pending = self.pending.clone();
+        self.radio_loading = true;
+        pending.fetch_add(1, Ordering::Relaxed);
+        runtime.spawn(async move {
+            let tracks = tokio::task::spawn_blocking(move || {
+                let bonuses = stats.scoring_bonuses(&candidates);
+                let bonus_by_key: HashMap<String, i32> = candidates
+                    .iter()
+                    .zip(bonuses.iter())
+                    .map(|(track, bonus)| (track_key(track), *bonus))
+                    .collect();
+                let prefs = moodify_clients::radio::RadioPreferences {
+                    hidden_track_keys: library
+                        .taste_feedback_key_set(moodify_storage::TasteFeedbackKind::Hide),
+                    disliked_track_keys: library
+                        .taste_feedback_key_set(moodify_storage::TasteFeedbackKind::Dislike),
+                    banned_artist_keys: library
+                        .taste_feedback_key_set(moodify_storage::TasteFeedbackKind::BanArtist),
+                    liked_track_keys: liked_keys,
+                    bonus_by_key,
+                    offline_only,
+                };
+                moodify_clients::radio::build_track_radio(&seed, &candidates, &prefs, 25)
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(AppEvent::RadioBuilt(tracks));
+            pending.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+
+    pub(crate) fn spawn_arch_reload(&self) {
+        let Some(runtime) = &self.runtime else { return };
+        let manager = self.arch.clone();
+        let tx = self.tx.clone();
+        let pending = self.pending.clone();
+        pending.fetch_add(1, Ordering::Relaxed);
+        runtime.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || manager.reload_modules()).await;
+            let _ = tx.send(AppEvent::ArchModulesChanged);
+            pending.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+
+    pub(crate) fn spawn_arch_import(&self, path: String) {
+        let Some(runtime) = &self.runtime else {
+            return;
+        };
+        let manager = self.arch.clone();
+        let tx = self.tx.clone();
+        let pending = self.pending.clone();
+        pending.fetch_add(1, Ordering::Relaxed);
+        runtime.spawn(async move {
+            let result =
+                tokio::task::spawn_blocking(move || manager.import_module_file(Path::new(&path)))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+            let _ = tx.send(AppEvent::ArchImportDone(result));
+            pending.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+
+    pub(crate) fn spawn_local_import(&self, folder: String) {
+        let Some(runtime) = &self.runtime else {
+            return;
+        };
+        let library = self.library.clone();
+        let stats = self.stats.clone();
+        let tx = self.tx.clone();
+        let pending = self.pending.clone();
+        pending.fetch_add(1, Ordering::Relaxed);
+        runtime.spawn(async move {
+            let imported = tokio::task::spawn_blocking(move || {
+                let tracks = moodify_clients::localimport::import_folder(&folder);
+                let name = Path::new(&folder)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| folder.clone());
+                let playlist_id = library.create_playlist(&name, "");
+                let count = if playlist_id > 0 {
+                    library.add_tracks(playlist_id, &tracks) as usize
+                } else {
+                    0
+                };
+                let snapshot = load_snapshot(&library, &stats);
+                (snapshot, name, count)
+            })
+            .await;
+            if let Ok((snapshot, name, count)) = imported {
+                let _ = tx.send(AppEvent::LibrarySnapshot(snapshot));
+                let _ = tx.send(AppEvent::LocalImportDone { name, count });
+            }
+            pending.fetch_sub(1, Ordering::Relaxed);
+        });
     }
 
     fn poll_smtc_actions(&mut self) {

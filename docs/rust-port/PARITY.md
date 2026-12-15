@@ -134,7 +134,11 @@ preload `play_file` API remains in `moodify-audio` for the spike binary.
 | YouTube account API: OAuth builders (127.0.0.1:8889, PKCE S256, `youtube.readonly`), search parse | `youtube`; parser/URL tests | automated (parse) / code only (live) |
 | Gate | fmt/clippy `-D warnings`/`cargo test --workspace` (136 tests) green | automated |
 | tst_lyrics, tst_radio, tst_radiobrowser, tst_podcasts, tst_tags, tst_listeningstats | moodify-clients / storage | **done (Phase 4, automated)** — see below |
-| tst_releaseradar, tst_personalization, tst_ai, tst_aiclient, tst_djsession, tst_notifications, tst_searchartists, tst_localimport | moodify-clients / ui | parsers/builders landed Phase 4 (code only for live flows); suites ported with pages in Phase 5 |
+| tst_archmodules | moodify-clients::arch | **done (Phase 7, automated)** — equivalent coverage (load/promises/sha/zip/disabled/example module) |
+| tst_aiclient, tst_searchartists, tst_localimport, tst_releaseradar | moodify-clients | **done (Phase 7, automated)** — parser/store tests mirroring the C++ data rows |
+| tst_notifications | moodify-clients::notifications | **partial (Phase 7)** — item store/dedupe/persist/launch-arg done; network refresh (chart/release fetches + seen logic) not ported |
+| tst_personalization | storage + clients | **partial** — taste-feedback storage (Phase 2) + smart-playlist storage done; discover-weekly/daylist/wrapped-genre builders in DjSession not ported |
+| tst_ai, tst_djsession | moodify-clients::groq | **partial** — AiClient parsers/builders done (Phase 7); DjSession set-building/narration session logic not ported |
 | tst_appcontext, tst_accessibility, tst_toggletab, tst_dropdown | moodify-ui | **done (Phase 5, automated/check-in-app)** — see below |
 
 ## Phase 5 — UI shell + vertical slice (2026-12-15)
@@ -184,3 +188,34 @@ release carries. SMTC thumbnails use fetched artwork pixels when
 available (placeholder PNG otherwise, refreshed when art arrives).
 Notification inbox UI (bell popover) remains Phase 7; activation clicks
 currently toast the notification id.
+
+## Phase 7 — .arch engine, i18n, remaining pages, parity audit (2026-12-15)
+
+| Item | Evidence | Label |
+|---|---|---|
+| `.arch` JS modules on QuickJS (rquickjs): per-module worker threads (engine is thread-affine), CommonJS bootstrap + synchronous `__archNetRequest` host fetch (15 s, buffered) behind the Android `fetch()`/Promise surface, Android compat wrapper (signature dispatch by arity, result normalization), promise settling by pumping pending jobs (20 s cap) | `moodify-clients::arch`; boot/wrap JS ported verbatim from `ArchModuleManager.cpp` | automated (5 tests) |
+| Module lifecycle: folder/.js/.arch-zip loading (stored+deflated entries, traversal-safe), Android + legacy manifest parsing, entry SHA-256 enforcement, settings defaults with QSettings overrides (`archModules/<id>/settings/<key>`), enabled flags (`archModules/<id>/enabled`) | tests: promise-chain module search/lyrics/stream, bad-SHA rejection, zip import, disabled skip, bundled LRCLIB example loads | automated |
+| `.arch` in the resolver chain (between cache and yt-dlp, as in C++) + lyrics race adapters; Settings → JS modules section (list, enable toggles, import-by-path, reload) | `ArchProvider` impl on the manager wired into resolve/prefetch/download spawns; arch lyrics providers appended to the race | automated (engine) / code only (Settings interaction) |
+| i18n: six locales (`fil`, `ceb`, `es`, `id`, `ja`, `ko`) from the embedded Qt `.ts` files, `moodify/language` setting (empty = system), Settings language selector applying immediately; shell/nav/headings/player/settings strings routed through `tr()` | `moodify-ui::i18n` (TS parser + entity decoding); tests incl. bundled Spanish table lookup | automated |
+| Charts page (iTunes country chart with Deezer fallback, country persisted), Podcasts page (subscribe by RSS URL, refresh, episode play via stream/local file), Radio page (seeded build from library taste: feedback keys + listening bonuses, then play), Wrapped page (totals + top tracks/artists), Profile page (display name/bio/avatar via `UserProfile`), Artist page (Go-to-artist from track menus), Equalizer page, Fullscreen lyrics page, Notifications page (store-backed list) | pages render from cached snapshots/async spawns; headless snapshot shows expanded nav + live update notification | checked in app (shell) / code only (page interactions) |
+| Local folder import (Library page): recursive scan → playlist, using the `tst_localimport` filename/M3U rules | `localimport` tests incl. C++ import-order case | automated (logic) / code only (UI) |
+| Gate | fmt/clippy `-D warnings`/`cargo test --workspace` (185 tests) green; snapshot + AccessKit re-verified | automated |
+
+### Parity audit — remaining gaps (honest list)
+
+- **Not ported:** DjSession set-building/narration session
+  (`tst_ai`, `tst_djsession` beyond AiClient parsers), personalization
+  builders (Discover Weekly/daylist/smart-rule evaluation/wrapped
+  genres — `tst_personalization` partially covered by storage),
+  NotificationService network refresh (chart/release fetches and seen
+  logic — store is ported), Together session live loop (protocol
+  builders only, Phase 4), Spotify/YouTube account flows beyond
+  builders/parsers, IntroSplash, tray/mini-player (not in locked scope).
+- **Code only (compiled, not exercised end-to-end):** SMTC flyout
+  interaction, toast delivery, Discord OAuth browser round-trip and
+  presence with a live client, updater install, NSIS compile
+  (makensis unavailable here), .arch Settings interactions, Charts/
+  Podcasts/Radio page interactions, Groq live calls, Together.
+- **Versioning:** Rust binary is 0.1.0 vs C++ 3.7.1 (see Phase 6 note);
+  release versioning must be unified before update prompts are meaningful
+  for shipped builds.

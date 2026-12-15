@@ -5,20 +5,27 @@
 //! Pure parsers are unit-tested offline; live network calls are thin
 //! reqwest wrappers whose request shapes mirror the C++ clients.
 
+pub mod arch;
 pub mod charts;
 pub mod diagnostics;
 pub mod discord;
 pub mod groq;
+pub mod localimport;
 pub mod lyrics;
 pub mod metadata;
+pub mod notifications;
 pub mod podcasts;
 pub mod radio;
 pub mod radiobrowser;
+pub mod release_radar;
+pub mod search_artists;
 pub mod spotify_import;
 pub mod tags;
 pub mod together;
 pub mod updates;
 pub mod youtube;
+
+pub use arch::{ArchModuleInfo, ArchModuleManager};
 
 pub use lyrics::{
     clean_artist_for_lyrics, clean_title_for_lyrics, detect_format, is_plausible_match,

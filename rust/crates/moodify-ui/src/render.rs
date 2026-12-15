@@ -6,12 +6,32 @@ use crate::app::{format_time_ms, placeholder_rgba, single_move, MoodifyApp, Page
 use moodify_core::{format_duration, track_key, RepeatMode, Track};
 use rust_glass::prelude::*;
 
-const NAV_ITEMS: [(Icon, &str); 5] = [
-    (Icon::Home, "Home"),
-    (Icon::Search, "Search"),
-    (Icon::Grid, "Library"),
-    (Icon::Heart, "Liked Songs"),
-    (Icon::Gear, "Settings"),
+const NAV_ICONS: [Icon; 11] = [
+    Icon::Home,
+    Icon::Search,
+    Icon::Grid,
+    Icon::Heart,
+    Icon::Star,
+    Icon::Music,
+    Icon::Wifi,
+    Icon::Calendar,
+    Icon::User,
+    Icon::Sliders,
+    Icon::Gear,
+];
+
+const NAV_SOURCES: [&str; 11] = [
+    "Home",
+    "Search",
+    "Library",
+    "Liked Songs",
+    "Charts",
+    "Podcasts",
+    "Radio",
+    "Wrapped",
+    "Profile",
+    "Equalizer",
+    "Settings",
 ];
 
 const QUALITY_LABELS: [&str; 5] = ["Automatic", "Low", "Normal", "High", "Best"];
@@ -163,21 +183,34 @@ impl MoodifyApp {
                 }
                 ui.space(8.0);
                 let before = self.nav_selected;
-                if nav_list(ui, &mut self.nav_selected, &NAV_ITEMS) && self.nav_selected != before {
+                let nav_labels: Vec<String> =
+                    NAV_SOURCES.iter().map(|source| self.tr(source)).collect();
+                let nav_items: Vec<(Icon, &str)> = NAV_ICONS
+                    .iter()
+                    .zip(nav_labels.iter())
+                    .map(|(icon, label)| (*icon, label.as_str()))
+                    .collect();
+                if nav_list(ui, &mut self.nav_selected, &nav_items) && self.nav_selected != before {
                     let page = match self.nav_selected {
                         0 => Page::Home,
                         1 => Page::Search,
                         2 => Page::Library,
                         3 => Page::Liked,
+                        4 => Page::Charts,
+                        5 => Page::Podcasts,
+                        6 => Page::Radio,
+                        7 => Page::Wrapped,
+                        8 => Page::Profile,
+                        9 => Page::Equalizer,
                         _ => Page::Settings,
                     };
                     self.set_page(page, self.nav_selected);
                 }
                 ui.space(10.0);
                 ui.separator();
-                ui.caption("Playlists");
+                ui.caption(&self.tr("Playlists"));
                 ui.space(4.0);
-                let height = (ui.available_height() - 30.0).max(60.0);
+                let height = (ui.available_height() - 78.0).max(60.0);
                 let playlists = self.playlists.clone();
                 ScrollArea::new()
                     .id("side-playlists")
@@ -194,6 +227,17 @@ impl MoodifyApp {
                             }
                         }
                     });
+                ui.space(6.0);
+                let notif_count = self.notifications.unread_count();
+                let notif_label = if notif_count > 0 {
+                    format!("{} ({})", self.tr("Notifications"), notif_count)
+                } else {
+                    self.tr("Notifications")
+                };
+                let nav = self.nav_selected;
+                if ui.button(&notif_label).clicked() {
+                    self.set_page(Page::Notifications, nav);
+                }
             });
     }
 
@@ -210,6 +254,15 @@ impl MoodifyApp {
                     Page::Library => self.render_library(ui),
                     Page::Playlist => self.render_playlist(ui),
                     Page::Liked => self.render_liked(ui),
+                    Page::Charts => self.render_charts(ui),
+                    Page::Podcasts => self.render_podcasts(ui),
+                    Page::Radio => self.render_radio(ui),
+                    Page::Wrapped => self.render_wrapped(ui),
+                    Page::Profile => self.render_profile(ui),
+                    Page::Equalizer => self.render_equalizer_page(ui),
+                    Page::Artist => self.render_artist(ui),
+                    Page::Fullscreen => self.render_fullscreen(ui),
+                    Page::Notifications => self.render_notifications(ui),
                     Page::Settings => self.render_settings(ui),
                 });
         });
@@ -231,14 +284,14 @@ impl MoodifyApp {
     }
 
     fn render_home(&mut self, ui: &mut Ui) {
-        ui.heading("Home");
+        ui.heading(&self.tr("Home"));
         if !self.library_loaded {
             ui.caption("Loading your library…");
         }
         ui.space(8.0);
 
         if !self.history.is_empty() {
-            ui.strong("Recently played");
+            ui.strong(&self.tr("Recently played"));
             ui.space(4.0);
             let recent: Vec<Track> = self.history.iter().take(8).cloned().collect();
             let height = (recent.len() as f32 * 46.0).min(46.0 * 8.0);
@@ -249,7 +302,7 @@ impl MoodifyApp {
         }
 
         if !self.top_tracks_cache.is_empty() {
-            ui.strong("Your top tracks");
+            ui.strong(&self.tr("Your top tracks"));
             ui.space(4.0);
             let top: Vec<Track> = self
                 .top_tracks_cache
@@ -275,7 +328,7 @@ impl MoodifyApp {
     }
 
     fn render_search(&mut self, ui: &mut Ui) {
-        ui.heading("Search");
+        ui.heading(&self.tr("Search"));
         let _resp = ui.search_field(&mut self.search_query, "Songs, artists, albums…");
         ui.space(6.0);
         if self.searching_online {
@@ -314,7 +367,7 @@ impl MoodifyApp {
     }
 
     fn render_library(&mut self, ui: &mut Ui) {
-        ui.heading("Library");
+        ui.heading(&self.tr("Library"));
         ui.space(6.0);
         ui.horizontal(|ui| {
             let _name = ui.search_field(&mut self.new_playlist_name, "New playlist name");
@@ -353,6 +406,20 @@ impl MoodifyApp {
                 if !link.is_empty() {
                     self.share_import_text.clear();
                     self.handle_share_link(&link);
+                }
+            }
+        });
+        ui.space(10.0);
+        ui.strong(&self.tr("Import folder"));
+        ui.space(4.0);
+        ui.horizontal(|ui| {
+            let hint = self.tr("Path to a folder of audio files");
+            let _folder = ui.search_field(&mut self.local_import_path, &hint);
+            if ui.button(&self.tr("Import folder")).clicked() {
+                let folder = self.local_import_path.trim().to_string();
+                if !folder.is_empty() {
+                    self.local_import_path.clear();
+                    self.spawn_local_import(folder);
                 }
             }
         });
@@ -411,10 +478,29 @@ impl MoodifyApp {
     }
 
     fn render_settings(&mut self, ui: &mut Ui) {
-        ui.heading("Settings");
+        ui.heading(&self.tr("Settings"));
         ui.space(6.0);
 
-        ui.strong("Playback");
+        ui.label(&self.tr("Language"));
+        let saved_language = self
+            .settings
+            .get_string("moodify/language")
+            .unwrap_or_default();
+        let mut language_idx = crate::i18n::UI_LANGUAGES
+            .iter()
+            .position(|code| *code == saved_language)
+            .unwrap_or(0);
+        if ui
+            .segmented(&mut language_idx, &crate::i18n::LANGUAGE_LABELS)
+            .changed()
+        {
+            let code = crate::i18n::UI_LANGUAGES[language_idx];
+            self.set_language(code);
+        }
+        ui.caption(&self.tr("Moodify's interface language - applies immediately"));
+        ui.space(10.0);
+
+        ui.strong(&self.tr("Playback"));
         ui.space(4.0);
         ui.label(&format!("Volume · {}%", self.volume_percent));
         let resp = ui.slider(&mut self.volume_slider, 0.0..=100.0);
@@ -488,37 +574,7 @@ impl MoodifyApp {
             self.apply_mix();
         }
         ui.space(10.0);
-
-        ui.strong("Equalizer");
-        let mut eq_on = self.eq_enabled;
-        if ui.toggle(&mut eq_on, "Enable equalizer").changed() {
-            self.eq_enabled = eq_on;
-            self.settings.set_bool("eq/enabled", eq_on);
-            self.apply_mix();
-        }
-        let mut preamp = self.preamp_db as f32;
-        ui.label("Preamp");
-        let resp = ui.slider(&mut preamp, -12.0..=12.0);
-        ui.ctx.access_label(resp.id, "EQ preamp");
-        if resp.changed() {
-            self.preamp_db = f64::from(preamp);
-            self.settings.set_f64("eq/preamp", self.preamp_db);
-            self.apply_mix();
-        }
-        for i in 0..moodify_audio::dsp::BAND_COUNT {
-            let freq = moodify_audio::dsp::BAND_FREQS[i];
-            ui.label(&format_freq(freq));
-            let mut gain = self.eq_bands[i] as f32;
-            let resp = ui.slider(&mut gain, -12.0..=12.0);
-            ui.ctx
-                .access_label(resp.id, format!("EQ band {}", format_freq(freq)));
-            if resp.changed() {
-                self.eq_bands[i] = f64::from(gain);
-                self.settings
-                    .set_f64(&format!("eq/band{i}"), self.eq_bands[i]);
-                self.apply_mix();
-            }
-        }
+        self.eq_controls(ui);
         ui.space(10.0);
         ui.strong("Updates");
         ui.caption(&format!(
@@ -614,7 +670,371 @@ impl MoodifyApp {
             );
         }
         ui.space(10.0);
+
+        ui.strong(&self.tr("JS modules (.arch)"));
+        ui.caption(&self.tr("Import .arch packages or .js files by path; modules can provide search, lyrics and stream URLs"));
+        let modules = self.arch_modules.clone();
+        if modules.is_empty() {
+            ui.caption(&self.tr("No modules imported."));
+        }
+        for info in &modules {
+            let mut enabled = info.enabled;
+            let label = format!("{} · {}", info.name, info.version);
+            if ui.toggle(&mut enabled, &label).changed() {
+                self.arch.set_module_enabled(&info.id, enabled);
+                self.arch_modules = self.arch.modules();
+            }
+            if !info.author.is_empty() || !info.description.is_empty() {
+                ui.caption(&format!("{} — {}", info.author, info.description));
+            }
+            if !info.load_error.is_empty() {
+                ui.caption(&format!("{}: {}", self.tr("Load error"), info.load_error));
+            }
+        }
+        ui.horizontal(|ui| {
+            let hint = self.tr("Path to .arch or .js file");
+            let _path = ui.search_field(&mut self.arch_import_path, &hint);
+            if ui.button(&self.tr("Import")).clicked() {
+                let path = self.arch_import_path.trim().to_string();
+                if !path.is_empty() {
+                    self.arch_import_path.clear();
+                    self.spawn_arch_import(path);
+                }
+            }
+            if ui.button(&self.tr("Reload modules")).clicked() {
+                self.spawn_arch_reload();
+            }
+        });
+        ui.space(10.0);
         ui.caption("Diagnostics are anonymous (counts only) and queue locally until an endpoint is configured.");
+    }
+
+    fn eq_controls(&mut self, ui: &mut Ui) {
+        ui.strong(&self.tr("Equalizer"));
+        let mut eq_on = self.eq_enabled;
+        if ui
+            .toggle(&mut eq_on, &self.tr("Enable equalizer"))
+            .changed()
+        {
+            self.eq_enabled = eq_on;
+            self.settings.set_bool("eq/enabled", eq_on);
+            self.apply_mix();
+        }
+        let mut preamp = self.preamp_db as f32;
+        ui.label("Preamp");
+        let resp = ui.slider(&mut preamp, -12.0..=12.0);
+        ui.ctx.access_label(resp.id, "EQ preamp");
+        if resp.changed() {
+            self.preamp_db = f64::from(preamp);
+            self.settings.set_f64("eq/preamp", self.preamp_db);
+            self.apply_mix();
+        }
+        for i in 0..moodify_audio::dsp::BAND_COUNT {
+            let freq = moodify_audio::dsp::BAND_FREQS[i];
+            ui.label(&format_freq(freq));
+            let mut gain = self.eq_bands[i] as f32;
+            let resp = ui.slider(&mut gain, -12.0..=12.0);
+            ui.ctx
+                .access_label(resp.id, format!("EQ band {}", format_freq(freq)));
+            if resp.changed() {
+                self.eq_bands[i] = f64::from(gain);
+                self.settings
+                    .set_f64(&format!("eq/band{i}"), self.eq_bands[i]);
+                self.apply_mix();
+            }
+        }
+    }
+
+    fn render_equalizer_page(&mut self, ui: &mut Ui) {
+        ui.heading(&self.tr("Equalizer"));
+        ui.space(6.0);
+        self.eq_controls(ui);
+    }
+
+    fn render_charts(&mut self, ui: &mut Ui) {
+        ui.heading(&self.tr("Charts"));
+        ui.space(6.0);
+        ui.horizontal(|ui| {
+            let _country = ui.search_field(&mut self.charts_country_input, "US");
+            if ui.button(&self.tr("Load chart")).clicked() {
+                self.spawn_charts_load();
+            }
+        });
+        if self.charts_loading {
+            ui.caption(&self.tr("Loading chart…"));
+        }
+        ui.space(8.0);
+        if self.charts_tracks.is_empty() {
+            ui.caption(&self.tr("The country top-songs chart will appear here."));
+            return;
+        }
+        let tracks = self.charts_tracks.clone();
+        let height = (tracks.len() as f32 * 46.0).min(46.0 * 14.0);
+        if let Some(action) = self.track_list(ui, "charts-tracks", &tracks, height, None) {
+            self.handle_row_action(action, tracks, None);
+        }
+    }
+
+    fn render_podcasts(&mut self, ui: &mut Ui) {
+        ui.heading(&self.tr("Podcasts"));
+        ui.space(6.0);
+        ui.horizontal(|ui| {
+            let hint = self.tr("Podcast RSS URL");
+            let _url = ui.search_field(&mut self.podcast_url_input, &hint);
+            if ui.button(&self.tr("Subscribe")).clicked() {
+                let url = self.podcast_url_input.trim().to_string();
+                if !url.is_empty() {
+                    self.podcast_url_input.clear();
+                    self.spawn_podcast_fetch(url);
+                }
+            }
+        });
+        if self.podcast_loading {
+            ui.caption(&self.tr("Loading feed…"));
+        }
+        ui.space(8.0);
+        if self.podcast_subscriptions.is_empty() {
+            ui.caption(&self.tr("No podcast subscriptions yet. Paste an RSS feed URL above."));
+            return;
+        }
+        let subscriptions = self.podcast_subscriptions.clone();
+        for subscription in &subscriptions {
+            ui.strong(&subscription.title);
+            ui.space(2.0);
+            ui.horizontal(|ui| {
+                if ui.button(&self.tr("Refresh")).clicked() {
+                    self.spawn_podcast_fetch(subscription.feed_url.clone());
+                }
+            });
+            let episodes = self
+                .podcast_episodes
+                .get(&subscription.feed_url)
+                .cloned()
+                .unwrap_or_default();
+            if episodes.is_empty() {
+                ui.caption(&self.tr("No episodes loaded."));
+            } else {
+                let tracks: Vec<Track> = episodes
+                    .iter()
+                    .map(|episode| Track {
+                        title: episode.title.clone(),
+                        artist: subscription.title.clone(),
+                        duration_sec: episode.duration_sec,
+                        local_file: if episode.local_file.is_empty() {
+                            episode.audio_url.clone()
+                        } else {
+                            episode.local_file.clone()
+                        },
+                        ..Default::default()
+                    })
+                    .collect();
+                let height = (tracks.len() as f32 * 46.0).min(46.0 * 8.0);
+                if let Some(action) = self.track_list(ui, "podcast-episodes", &tracks, height, None)
+                {
+                    self.handle_row_action(action, tracks, None);
+                }
+            }
+            ui.space(10.0);
+        }
+    }
+
+    fn render_radio(&mut self, ui: &mut Ui) {
+        ui.heading(&self.tr("Radio"));
+        ui.space(6.0);
+        match self.current_track() {
+            Some(track) => {
+                ui.caption(&format!(
+                    "{}: {} — {}",
+                    self.tr("Seeded from"),
+                    track.artist,
+                    track.title
+                ));
+            }
+            None => {
+                ui.caption(&self.tr("Radio builds a queue from your library taste (likes, skips, listening history)."));
+            }
+        }
+        ui.space(6.0);
+        if ui.button(&self.tr("Build radio")).clicked() {
+            self.spawn_radio_build();
+        }
+        if self.radio_loading {
+            ui.caption(&self.tr("Building radio…"));
+        }
+        ui.space(8.0);
+        if !self.radio_tracks.is_empty() {
+            let tracks = self.radio_tracks.clone();
+            let height = (tracks.len() as f32 * 46.0).min(46.0 * 12.0);
+            if let Some(action) = self.track_list(ui, "radio-tracks", &tracks, height, None) {
+                self.handle_row_action(action, tracks, None);
+            }
+        }
+    }
+
+    fn render_wrapped(&mut self, ui: &mut Ui) {
+        ui.heading(&self.tr("Wrapped"));
+        ui.space(6.0);
+        if !self.library_loaded {
+            ui.caption(&self.tr("Loading your library…"));
+        }
+        let listened = self.stats_total_listened_sec;
+        ui.label(&format!(
+            "{}: {} · {} {} {}m",
+            self.tr("Total plays"),
+            self.stats_total_plays,
+            self.tr("Listened"),
+            listened / 3600,
+            (listened % 3600) / 60
+        ));
+        ui.space(10.0);
+        if !self.top_tracks_cache.is_empty() {
+            ui.strong(&self.tr("Your top tracks"));
+            ui.space(4.0);
+            let top: Vec<Track> = self
+                .top_tracks_cache
+                .iter()
+                .map(|top| top.track.clone())
+                .collect();
+            let height = (top.len() as f32 * 46.0).min(46.0 * 10.0);
+            if let Some(action) = self.track_list(ui, "wrapped-top", &top, height, None) {
+                self.handle_row_action(action, top, None);
+            }
+            ui.space(10.0);
+        }
+        if !self.top_artists_cache.is_empty() {
+            ui.strong(&self.tr("Your top artists"));
+            ui.space(4.0);
+            for artist in self.top_artists_cache.clone() {
+                ui.label(&format!("{} · {}", artist.name, artist.plays));
+            }
+        }
+    }
+
+    fn render_profile(&mut self, ui: &mut Ui) {
+        ui.heading(&self.tr("Profile"));
+        ui.space(6.0);
+        ui.strong(&self.profile.display_name());
+        ui.space(6.0);
+        ui.label(&self.tr("Display name"));
+        let name_hint = self.tr("Display name");
+        let _name = ui.search_field(&mut self.profile_name_input, &name_hint);
+        ui.label(&self.tr("Bio"));
+        let bio_hint = self.tr("Bio");
+        let _bio = ui.search_field(&mut self.profile_bio_input, &bio_hint);
+        if ui.button(&self.tr("Save profile")).clicked() {
+            let name = self.profile_name_input.trim().to_string();
+            let bio = self.profile_bio_input.trim().to_string();
+            self.profile.set_display_name(&name);
+            self.profile.set_bio(&bio);
+            self.pending_toast = Some(self.tr("Profile saved"));
+        }
+        ui.space(10.0);
+        ui.label(&self.tr("Avatar image path"));
+        let avatar_hint = self.tr("Path to PNG or JPEG image");
+        let _avatar = ui.search_field(&mut self.profile_avatar_path_input, &avatar_hint);
+        ui.horizontal(|ui| {
+            if ui.button(&self.tr("Load avatar")).clicked() {
+                let path = self.profile_avatar_path_input.trim().to_string();
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        self.profile.set_avatar_png(&bytes);
+                        self.pending_toast = Some(self.tr("Avatar updated"));
+                    }
+                    Err(error) => {
+                        self.pending_toast =
+                            Some(format!("{}: {error}", self.tr("Could not read avatar")));
+                    }
+                }
+            }
+            if ui.button(&self.tr("Clear avatar")).clicked() {
+                self.profile.clear_avatar();
+                self.pending_toast = Some(self.tr("Avatar cleared"));
+            }
+        });
+        ui.caption(
+            &self.tr("Your Moodify profile — name, photo and bio are stored on this device"),
+        );
+    }
+
+    fn render_artist(&mut self, ui: &mut Ui) {
+        ui.heading(&self.artist_name);
+        let tracks = self.artist_tracks();
+        ui.caption(&format!("{} {}", tracks.len(), self.tr("songs")));
+        ui.space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button(&self.tr("Play")).clicked() && !tracks.is_empty() {
+                self.play_context(tracks.clone(), 0);
+            }
+            if ui.button(&self.tr("Shuffle play")).clicked() && !tracks.is_empty() {
+                self.set_shuffle(true);
+                self.play_context(tracks.clone(), 0);
+            }
+        });
+        ui.space(8.0);
+        if tracks.is_empty() {
+            ui.caption(&self.tr("No songs by this artist in your library yet."));
+            return;
+        }
+        let height = (tracks.len() as f32 * 46.0).min(46.0 * 14.0);
+        if let Some(action) = self.track_list(ui, "artist-tracks", &tracks, height, None) {
+            self.handle_row_action(action, tracks, None);
+        }
+    }
+
+    fn render_fullscreen(&mut self, ui: &mut Ui) {
+        let nav = self.nav_selected;
+        if ui.button(&self.tr("Back")).clicked() {
+            let previous = self.page_before_fullscreen;
+            self.set_page(previous, nav);
+        }
+        ui.space(10.0);
+        match self.current_track() {
+            Some(track) => {
+                ui.heading(&track.title);
+                ui.secondary(&track.artist);
+                if !track.album.is_empty() {
+                    ui.caption(&track.album);
+                }
+                ui.space(10.0);
+                ui.strong(&self.tr("Lyrics"));
+                if !self.lyrics_provider.is_empty() {
+                    ui.caption(&self.lyrics_provider.clone());
+                }
+                ui.space(4.0);
+                self.lyrics_view(ui);
+            }
+            None => {
+                ui.caption(&self.tr("Nothing is playing."));
+            }
+        }
+    }
+
+    fn render_notifications(&mut self, ui: &mut Ui) {
+        ui.heading(&self.tr("Notifications"));
+        ui.space(6.0);
+        let items = self.notifications.items().to_vec();
+        if items.is_empty() {
+            ui.caption(&self.tr("You're all caught up."));
+            return;
+        }
+        if self.notifications.unread_count() > 0 && ui.button(&self.tr("Mark all read")).clicked() {
+            self.notifications.mark_all_read();
+            self.pending_notification_id = None;
+        }
+        ui.space(6.0);
+        for item in items {
+            ui.strong(&item.title);
+            ui.caption(&format!("{} · {}", item.category.title(), item.subtitle));
+            if item.category == moodify_clients::notifications::NotificationCategory::AppUpdate
+                && ui.button(&self.tr("Open Settings to install")).clicked()
+            {
+                self.set_page(Page::Settings, 10);
+            }
+            if !item.read && ui.button(&self.tr("Mark read")).clicked() {
+                self.notifications.mark_read(&item.id);
+            }
+            ui.space(8.0);
+        }
     }
 
     pub(crate) fn track_list(
@@ -683,6 +1103,11 @@ impl MoodifyApp {
                         }
                         if menu.add(MenuItem::new("Add to queue")).clicked() {
                             pending = Some(RowAction::AddToQueue(track_clone.clone()));
+                        }
+                        if !track_clone.artist.trim().is_empty()
+                            && menu.add(MenuItem::new("Go to artist")).clicked()
+                        {
+                            pending = Some(RowAction::GoToArtist(track_clone.artist.clone()));
                         }
                         let like_label = if liked { "Unlike" } else { "Like" };
                         if menu.add(MenuItem::new(like_label)).clicked() {
@@ -863,7 +1288,7 @@ impl MoodifyApp {
             .padding(16.0)
             .show(ctx, |ui| {
                 ScrollArea::new().id("np-scroll").show(ui, |ui| {
-                    ui.heading("Now playing");
+                    ui.heading(&self.tr("Now playing"));
                     ui.space(6.0);
                     match &current {
                         Some(track) => {
@@ -907,11 +1332,16 @@ impl MoodifyApp {
                                     self.toggle_like(track);
                                 }
                             }
+                            if ui.button(&self.tr("Fullscreen")).clicked() {
+                                self.page_before_fullscreen = self.page;
+                                let nav = self.nav_selected;
+                                self.set_page(Page::Fullscreen, nav);
+                            }
                         }
                     });
                     ui.space(10.0);
                     ui.separator();
-                    ui.strong("Lyrics");
+                    ui.strong(&self.tr("Lyrics"));
                     if !self.lyrics_provider.is_empty() {
                         ui.caption(&self.lyrics_provider);
                     }
@@ -919,7 +1349,7 @@ impl MoodifyApp {
                     self.lyrics_view(ui);
                     ui.space(10.0);
                     ui.separator();
-                    ui.strong("Queue");
+                    ui.strong(&self.tr("Queue"));
                     ui.caption(&format!("{} songs · drag to reorder", queue_len));
                     ui.space(4.0);
                     if queue_len == 0 {
