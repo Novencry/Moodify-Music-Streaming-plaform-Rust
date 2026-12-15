@@ -71,7 +71,7 @@ YouTube (C++ enum could hold them, writes only ever produce 0/1).
 | C++ suite | Rust home | Status |
 |---|---|---|
 | tst_playbackqueue, tst_playhistory, tst_fuzz (history parts) | moodify-core | **done (Phase 1, automated)** |
-| tst_fuzz (yt-dlp search JSON, lyrics matcher, cache-cycle helpers) | moodify-audio / moodify-clients | deferred to Phases 3–4 with their parsers |
+| tst_fuzz (yt-dlp search JSON, lyrics matcher, cache-cycle helpers) | moodify-audio / moodify-clients | **done (Phases 3–4)** — yt-dlp/cache in Phase 3, lyrics matcher in Phase 4 |
 | tst_locallibrary, tst_securetokenstore, tst_backup, tst_userprofile | moodify-storage | **done (Phase 2, automated)** — see below |
 
 ## Phase 2 — storage (2026-12-15)
@@ -111,5 +111,28 @@ Deviations: loudnorm/pitch/spatial stay on the ffmpeg graph exactly as in
 C++ (pure-Rust replacements would not be bit-comparable); the in-process
 DSP covers EQ/gain/crossfade like `DspEngine::pump`. The Phase 0 spike's
 preload `play_file` API remains in `moodify-audio` for the spike binary.
-| tst_lyrics, tst_radio, tst_radiobrowser, tst_releaseradar, tst_personalization, tst_ai, tst_aiclient, tst_djsession, tst_podcasts, tst_notifications, tst_spotifymatches, tst_searchartists, tst_searchparse, tst_localimport, tst_tags, tst_listeningstats | moodify-clients / core | not started (Phase 4) |
+
+## Phase 4 — service clients (2026-12-15)
+
+| Item | Evidence | Label |
+|---|---|---|
+| Lyrics matcher (`titleStrong && !artistContradicted && total >= 55`), cleaning/noise/featuring rules, split titles, format detection | `moodify-clients::lyrics`; `tst_lyrics` matcher cases ported (17 integration tests incl. diacritics/featuring/live-drift) | automated |
+| Lyrics race: parallel providers, synced beats plain, plain fallback after all settle, disabled providers skipped, lyrics.ovh last in provider order | stub-provider async tests (deterministic delays mirror C++ fake replies); LRCLIB/SimpMusic/YouLyPlus/VTT parsers unit-tested | automated (race/parsers) / code only (live providers) |
+| Radio builders (track/artist/album), taste eligibility, duration window 45–900 s, greedy penalties (−30 previous artist, −20 at ≥2 repeats) | `radio`; `tst_radio` cases ported | automated |
+| Radio Browser station parse + search order | `radiobrowser` parser tests; live fetch is a thin reqwest wrapper | automated (parse) / code only (live) |
+| Podcast RSS: enclosure required, guid→enclosure fallback, `itunes:duration` plain/MM:SS/HH:MM:SS | `podcasts`; `tst_podcasts` cases ported. Deviation: feed-rs NPT parsing collapses `MM:SS` to seconds, so durations/guids are also extracted from raw XML in document order (C++ outcomes preserved) | automated |
+| Tag editor: lofty MP3/FLAC read/write, cover replace/remove, atomic temp+rename, tagless-file frame creation | `tags`; MP3 round-trip preserves audio bytes (ffmpeg-generated fixture when available) | automated |
+| Metadata (iTunes→MusicBrainz fill-in, `metadata-cache.json`) + Deezer search parse | `metadata` parsers + cache round-trip logic; live fetch compiled | automated (parsers) / code only (live fetch) |
+| Charts: iTunes RSS by country (US fallback) + Deezer global | `charts` parsers | automated (parsers) / code only (live fetch) |
+| Spotify playlist import: embed `__NEXT_DATA__` parser, id-from-url (web/intl/URI) | `spotify_import`; fixture-page test (cover widest source, ms→s, empty-title skip) | automated (parser) / code only (live fetch) |
+| ListeningStats store: qualified plays (completed / ≥30 s / legacy non-skip), scoring bonuses & penalties, top tracks/artists, since-window | `moodify-storage::listening_stats`; `tst_listeningstats` semantics ported (4 tests) | automated |
+| Diagnostics: snapshot (counts only), scrub (home→`~`, appdata→`<appdata>`, strip query strings), outbox queue, install-id/clean-exit lifecycle | `diagnostics`; scrub/snapshot/outbox tests | automated |
+| Updates: version compare, release-asset preference | `updates` | automated |
+| Groq BYOK shapes (chat/TTS bodies, defaults `openai/gpt-oss-120b`, `canopylabs/orpheus-v1-english`/`autumn`) | `groq` builders; live calls compile, unconfigured ⇒ local fallbacks in callers | automated (bodies) / code only (live) |
+| Discord presence: IPC framing codec, activity builder (`kMaxImageUrlChars=256`, fitField 128/2), OAuth builders (scheme `discord-<id>:/authorize/callback`, scope `openid identify sdk.social_layer_presence`) | `discord`; framing/activity/OAuth tests. Default app id `1471077862894207160` | automated (protocol) / code only (live pipe loop, Phase 5/6) |
+| Together protocol: room-state build/parse (track shape, settings defaults, queue hash), control/add/join message builders | `together`; round-trip test (empty-id tracks skipped). Live socket loop lands with UI (Phase 5) | automated (protocol) / code only (live session) |
+| YouTube account API: OAuth builders (127.0.0.1:8889, PKCE S256, `youtube.readonly`), search parse | `youtube`; parser/URL tests | automated (parse) / code only (live) |
+| Gate | fmt/clippy `-D warnings`/`cargo test --workspace` (136 tests) green | automated |
+| tst_lyrics, tst_radio, tst_radiobrowser, tst_podcasts, tst_tags, tst_listeningstats | moodify-clients / storage | **done (Phase 4, automated)** — see below |
+| tst_releaseradar, tst_personalization, tst_ai, tst_aiclient, tst_djsession, tst_notifications, tst_searchartists, tst_localimport | moodify-clients / ui | parsers/builders landed Phase 4 (code only for live flows); suites ported with pages in Phase 5 |
 | tst_appcontext, tst_accessibility, tst_toggletab, tst_dropdown | moodify-ui | not started (Phase 5; AccessKit smoke in spike only) |

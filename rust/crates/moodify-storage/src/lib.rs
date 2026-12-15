@@ -10,6 +10,7 @@
 pub mod b64;
 pub mod backup;
 pub mod library;
+pub mod listening_stats;
 pub mod profile;
 pub mod secrets;
 pub mod settings;
@@ -23,6 +24,7 @@ pub use library::{
     AudioFeatures, DownloadRecord, LocalFolder, LocalLibrary, LocalPlaylist, PodcastEpisode,
     PodcastSubscription, SmartPlaylist, TasteFeedbackKind,
 };
+pub use listening_stats::{ListeningStats, TopArtist, TopTrack};
 pub use profile::UserProfile;
 pub use settings::{SettingsStore, SettingsValue};
 pub use share::{
