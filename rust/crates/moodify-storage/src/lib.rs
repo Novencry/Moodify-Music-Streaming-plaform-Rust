@@ -2,8 +2,34 @@
 //! schema in docs/rust-port/MAPPING.md §3), JSON stores (§4), DPAPI
 //! `SecureTokenStore` blobs (§7) and QSettings-compatible settings.
 //!
-//! Phase 0 only ships the copy-open smoke check below; Phase 2 lands the
-//! real stores with migrations and damaged-DB self-repair.
+//! Phase 2: the real stores with in-place migrations, damaged-DB
+//! self-repair/salvage, registry settings at the C++ QSettings location,
+//! ZIP backup/restore, playlist share links and the local profile.
+//! `smoke_open_copy` remains for the Phase 0 spike binary.
+
+pub mod b64;
+pub mod backup;
+pub mod library;
+pub mod profile;
+pub mod secrets;
+pub mod settings;
+pub mod share;
+pub mod zip_archive;
+
+pub use backup::{
+    apply_pending_restore_if_any, export_to, pending_restore_directory, stage_restore, BackupResult,
+};
+pub use library::{
+    AudioFeatures, DownloadRecord, LocalFolder, LocalLibrary, LocalPlaylist, PodcastEpisode,
+    PodcastSubscription, SmartPlaylist, TasteFeedbackKind,
+};
+pub use profile::UserProfile;
+pub use settings::{SettingsStore, SettingsValue};
+pub use share::{
+    decode_share_link, encode_share_link, shared_playlist_from_json, shared_playlist_from_tracks,
+    shared_playlist_to_json, track_from_shared, SharedPlaylist, SharedPlaylistTrack,
+};
+pub use zip_archive::ZipEntry;
 
 use rusqlite::Connection;
 use std::path::Path;

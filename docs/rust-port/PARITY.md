@@ -72,7 +72,24 @@ YouTube (C++ enum could hold them, writes only ever produce 0/1).
 |---|---|---|
 | tst_playbackqueue, tst_playhistory, tst_fuzz (history parts) | moodify-core | **done (Phase 1, automated)** |
 | tst_fuzz (yt-dlp search JSON, lyrics matcher, cache-cycle helpers) | moodify-audio / moodify-clients | deferred to Phases 3–4 with their parsers |
-| tst_locallibrary, tst_securetokenstore, tst_backup, tst_userprofile | moodify-storage | not started (Phase 2) |
+| tst_locallibrary, tst_securetokenstore, tst_backup, tst_userprofile | moodify-storage | **done (Phase 2, automated)** — see below |
+
+## Phase 2 — storage (2026-12-15)
+
+| Item | Evidence | Label |
+|---|---|---|
+| LocalLibrary rusqlite (playlists/folders/tracks dedupe+positions, liked, downloads upsert, taste feedback, audio features, podcasts, smart playlists, metadata rewrite) | `moodify-storage::library`; all `tst_locallibrary` cases ported incl. legacy migrations (missing columns), cover keys, dateAdded | automated |
+| Damaged-DB self-repair: stray-WAL fallback to main file; corrupt main rebuilt + row salvage with notice | both C++ damage fixtures ported and passing (grafted WAL, 0xFF-corrupted index page) | automated |
+| SecureTokenStore DPAPI (`dpapi1:` CryptProtectData desc "Moodify", `plain1:` fallback, legacy plaintext migration, undecodable reads empty) | `moodify-storage::secrets` over registry `SettingsStore` at the real QSettings root; live round-trips under a dedicated test root (real tree untouched) | automated (checked against Windows DPAPI) |
+| Settings registry compat (Qt types: REG_SZ strings/bools/doubles, DWORD ints, QWORD int64, MULTI_SZ lists) | `moodify-storage::settings`; typed accessors + recursive enumeration for backup export | automated |
+| Backup: VACUUM snapshot ZIP (stored, CRC-checked, traversal-safe), manifest SHA-256 verify, staged restore + apply (WAL sidecar cleanup, settings re-import) | `backup` + hand-ported `zip_archive` (format-identical stored ZIP; deviation from the suggested `zip` crate logged here — output is byte-format compatible) | automated |
+| Playlist share codec (`moodify://playlist/…` v2 zlib+base64url, legacy v1 JSON decode) | `share`; round-trip + rejection cases from tst_backup | automated |
+| UserProfile JSON (display-name precedence, persistence, avatar PNG bytes) | `profile`; tst_userprofile ported (avatar as PNG bytes instead of QPixmap) | automated |
+| Gate | fmt/clippy `-D warnings`/workspace tests (90 total) green | automated |
+
+Deviations: backup ZIP timestamps are UTC (C++ local time — not asserted
+anywhere); `dateAdded` uses English month abbreviations in UTC (C++
+QLocale local date; only midnight-boundary differed). |
 | tst_dspengine, tst_streamfirst, tst_ytdlpquality, tst_cachecycle, tst_downloads, tst_bundledtools | moodify-audio | **done (Phase 3, automated)** — see below |
 
 ## Phase 3 — audio engine + resolver (2026-12-15)
