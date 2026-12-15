@@ -4,6 +4,7 @@
 //! headless verification modes. Phases 1+ replace this wiring with the real
 //! AppContext-equivalent owned `App` state.
 
+use moodify_ui::app::{AppOptions, MoodifyApp};
 use moodify_ui::spike::Spike;
 use rust_glass::headless::Headless;
 use rust_glass::prelude::*;
@@ -41,6 +42,16 @@ fn main() {
         std::process::exit(accesskit_check(audio_path));
     }
 
+    let db_path = arg_value(&args, "--db").map(PathBuf::from);
+
+    if let Some(out) = arg_value(&args, "--app-snapshot") {
+        std::process::exit(app_snapshot(&out, db_path));
+    }
+
+    if args.iter().any(|a| a == "--app-accesskit-check") {
+        std::process::exit(app_accesskit_check(db_path));
+    }
+
     if let Some(out) = arg_value(&args, "--snapshot") {
         let mut app = Spike::new(audio_path);
         let mut headless = match Headless::new(1440, 900, 1.0) {
@@ -75,15 +86,20 @@ fn main() {
     }
 
     let options = Options {
-        title: "Moodify — Phase 0 spike".into(),
-        size: (1180.0, 820.0),
-        min_size: (640.0, 480.0),
+        title: "Moodify".into(),
+        size: (1280.0, 860.0),
+        min_size: (900.0, 600.0),
         ..Default::default()
     };
-    match run(options, Spike::new(audio_path)) {
+    let app_options = match &db_path {
+        Some(db) => check_options(Some(db.clone())),
+        None => AppOptions::default(),
+    };
+    let _ = &audio_path;
+    match run(options, MoodifyApp::with_options(app_options)) {
         Ok(()) => {}
         Err(err) => {
-            eprintln!("spike failed to start: {err}");
+            eprintln!("Moodify failed to start: {err}");
             std::process::exit(1);
         }
     }
@@ -163,6 +179,114 @@ fn accesskit_check(audio_path: Option<PathBuf>) -> i32 {
         0
     } else {
         println!("accesskit-check: FAIL (volume={has_volume} search={has_search})");
+        2
+    }
+}
+
+/// Options for headless app checks: an explicit `--db` copy wins;
+/// otherwise a throwaway temp database so checks never touch the
+/// user's real library.
+fn check_options(db_path: Option<PathBuf>) -> AppOptions {
+    let settings_root = format!(
+        r"Software\MoodifyRustPortTest\AppCheck{}",
+        std::process::id()
+    );
+    match db_path {
+        Some(db) => {
+            let parent = db.parent().map(|p| p.to_path_buf());
+            let stats_path = parent
+                .as_ref()
+                .map(|parent| parent.join("listening-stats.db"));
+            AppOptions {
+                db_path: Some(db),
+                stats_path,
+                data_dir: parent,
+                settings_root: Some(settings_root),
+            }
+        }
+        None => {
+            let dir =
+                std::env::temp_dir().join(format!("moodify-rust-app-check-{}", std::process::id()));
+            AppOptions {
+                db_path: Some(dir.join("moodify.db")),
+                stats_path: Some(dir.join("listening-stats.db")),
+                data_dir: Some(dir),
+                settings_root: Some(settings_root),
+            }
+        }
+    }
+}
+
+fn app_snapshot(out: &str, db_path: Option<PathBuf>) -> i32 {
+    let mut app = MoodifyApp::with_options(check_options(db_path));
+    let mut headless = match Headless::new(1440, 900, 1.0) {
+        Ok(h) => h,
+        Err(err) => {
+            eprintln!("headless unavailable: {err}");
+            return 2;
+        }
+    };
+    app.setup(&mut headless.ctx);
+    headless.settle(&mut app, 2.5);
+    let pixels = headless.pixels();
+    match image::RgbaImage::from_raw(1440, 900, pixels) {
+        Some(img) => match img.save(out) {
+            Ok(()) => {
+                println!(
+                    "app snapshot written: {out} (gpu quality {:?})",
+                    headless.info.gpu.quality
+                );
+                0
+            }
+            Err(err) => {
+                eprintln!("app snapshot save failed: {err}");
+                2
+            }
+        },
+        None => {
+            eprintln!("app snapshot pixel buffer shape mismatch");
+            2
+        }
+    }
+}
+
+fn app_accesskit_check(db_path: Option<PathBuf>) -> i32 {
+    let mut app = MoodifyApp::with_options(check_options(db_path));
+    let mut headless = match Headless::new(1280, 860, 1.0) {
+        Ok(h) => h,
+        Err(err) => {
+            eprintln!("headless unavailable: {err}");
+            return 2;
+        }
+    };
+    headless.ctx.set_accessibility(true);
+    app.setup(&mut headless.ctx);
+    headless.settle(&mut app, 2.5);
+    let nodes = headless.ctx.access_nodes();
+    let mut labelled = Vec::new();
+    for node in nodes {
+        if !node.label.is_empty() {
+            labelled.push(format!("{:?}:{}", node.role, node.label));
+        }
+    }
+    println!(
+        "app-accesskit: {} nodes, {} labelled",
+        nodes.len(),
+        labelled.len()
+    );
+    for line in labelled.iter().take(32) {
+        println!("  {line}");
+    }
+    let has_volume = labelled.iter().any(|l| l.contains("Volume"));
+    let has_search = labelled.iter().any(|l| l.to_lowercase().contains("search"));
+    let has_nav = labelled.iter().any(|l| l.contains("Home"));
+    if has_volume && has_search && has_nav && labelled.len() >= 5 {
+        println!("app-accesskit-check: PASS (labelled Volume + Search + nav present)");
+        0
+    } else {
+        println!(
+            "app-accesskit-check: FAIL (volume={has_volume} search={has_search} home={has_nav})"
+        );
         2
     }
 }

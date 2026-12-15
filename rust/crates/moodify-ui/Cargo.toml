@@ -7,4 +7,10 @@ description = "rust-glass UI: shell, pages, panels, widgets, theme"
 
 [dependencies]
 moodify-audio = { path = "../moodify-audio" }
+moodify-clients = { path = "../moodify-clients" }
+moodify-core = { path = "../moodify-core" }
+moodify-storage = { path = "../moodify-storage" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rust-glass = "=0.4.0"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }

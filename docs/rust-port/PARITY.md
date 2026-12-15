@@ -135,4 +135,28 @@ preload `play_file` API remains in `moodify-audio` for the spike binary.
 | Gate | fmt/clippy `-D warnings`/`cargo test --workspace` (136 tests) green | automated |
 | tst_lyrics, tst_radio, tst_radiobrowser, tst_podcasts, tst_tags, tst_listeningstats | moodify-clients / storage | **done (Phase 4, automated)** — see below |
 | tst_releaseradar, tst_personalization, tst_ai, tst_aiclient, tst_djsession, tst_notifications, tst_searchartists, tst_localimport | moodify-clients / ui | parsers/builders landed Phase 4 (code only for live flows); suites ported with pages in Phase 5 |
-| tst_appcontext, tst_accessibility, tst_toggletab, tst_dropdown | moodify-ui | not started (Phase 5; AccessKit smoke in spike only) |
+| tst_appcontext, tst_accessibility, tst_toggletab, tst_dropdown | moodify-ui | **done (Phase 5, automated/check-in-app)** — see below |
+
+## Phase 5 — UI shell + vertical slice (2026-12-15)
+
+| Item | Evidence | Label |
+|---|---|---|
+| Owned `MoodifyApp` (App/AppContext equivalent): queue, engine, library/stats/settings/history/session state, one place — no globals | `moodify-ui::app`; construction test over temp DBs/data dir/settings root | automated |
+| Tokio→UI bridge: library snapshots, yt-dlp search, resolver, lyrics race, artwork fetch, prefetch, downloads, diagnostics flush run off the UI thread and report via mpsc drained per frame; repaints requested while pending | `app.rs` spawns + `poll_bridge`; pages render only from cached snapshots | automated (local playback test) / code only (live network paths) |
+| Shell: glass sidebar (search field, nav, playlist list), blurred-artwork backdrop with **1000 ms crossfade**, **250 ms page fade**, capsule player bar | headless `--app-snapshot` (1440×900, copy of the real `moodify.db`): sidebar/Home/recent/top-tracks/player bar rendered, all 28 AccessKit nodes labelled | checked in app |
+| Home (recently played, top tracks, liked card, playlists), Search (library-as-you-type + online yt-dlp button), Library (create playlist), Playlist + Liked pages (Play/Shuffle play, virtualized rows, right-click menu: Play / Play next / Add to queue / Like / Download / Remove) | rendered in snapshot (Home); other pages compile and share the same `track_list` as Home | checked in app (Home) / code only (other pages' interactions) |
+| PlayerBar transport: play/pause (retry-while-paused via FailurePolicy), next/previous (history + 3 s restart rule), seek restart at offset, volume, shuffle/repeat (persisted `moodify/volume|shuffle|repeat` ints), like, Queue/Lyrics toggles | end-to-end test: local WAV through `MoodifyApp` → engine start, pause, seek-restart at 1000 ms — passing on the real output device | automated (checked against hardware) |
+| NowPlaying panel: artwork, transport, karaoke lyrics (LRC parse, word-tag strip, masked sweep; untimed lines display-only), queue drag-reorder via `ui.reorder` mapped to a single `PlaybackQueue::move_item` (bag/history remapping preserved) | `single_move` + LRC parser unit tests; panel compiles (windowed launch alive, title "Moodify") | automated (helpers) / code only (drag interaction) |
+| Settings page wired to real keys: volume, shuffle, repeat, streaming quality (`moodify/settings/streamingQuality`), offline mode, crossfade + seconds (1–12), EQ enable/preamp/10 bands (`eq/*`) applied live via `set_mix` | `render_settings`; values round-trip through the Phase 2 registry store | code only (slider interaction needs manual windowed check) |
+| Persistence: play-history (dedupe by key, stream-URL-only localFile, 60-cap, 1 s debounce), session save every 2 s while playing + on close, restored paused with position | `record_history` mirrors `PlayerController_persistence.cpp`; close saves synchronously | automated (logic in Phase 1 tests) / code only (timers) |
+| Diagnostics lifecycle in-app: `begin_session` crash detection toast, snapshot queue + flush when an endpoint is configured, `mark_clean_exit` on close | `app.rs` setup/close; headless snapshot shows the crash-recovery toast after an unclean headless exit (expected) | checked in app |
+| AccessKit: `--app-accesskit-check` — Volume + Search + nav labelled (28/28 nodes labelled) | headless run PASS | automated |
+| Windowed launch | `moodify.exe --db <copy>` alive 6 s+, window title "Moodify" | checked in app |
+| Gate | fmt/clippy `-D warnings`/`cargo test --workspace` (140 tests) green | automated |
+
+Deviations/scope notes for Phase 5: remote artwork pixels upload when the
+fetch completes (placeholder gradient meanwhile, keyed by cover key as in
+C++); the NowPlaying/queue drag and Settings sliders are compiled and
+rendered but not yet driven by synthetic input — manual windowed checks
+remain. Remaining pages (Charts, Podcasts, Radio, Release Radar, AI/DJ,
+Together, imports) land with Phase 6/7 wiring on top of this shell.
