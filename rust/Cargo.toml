@@ -21,6 +21,7 @@ name = "moodify"
 path = "src/main.rs"
 
 [dependencies]
+moodify-core = { path = "crates/moodify-core" }
 moodify-ui = { path = "crates/moodify-ui" }
 moodify-storage = { path = "crates/moodify-storage" }
 moodify-audio = { path = "crates/moodify-audio" }

@@ -7,6 +7,8 @@
 //! Playlist/Liked/Settings/NowPlaying), driven from the composition root.
 
 pub mod app;
+pub mod discord_loop;
+pub mod platform;
 pub mod render;
 pub mod spike;
 

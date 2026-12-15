@@ -160,3 +160,27 @@ C++); the NowPlaying/queue drag and Settings sliders are compiled and
 rendered but not yet driven by synthetic input — manual windowed checks
 remain. Remaining pages (Charts, Podcasts, Radio, Release Radar, AI/DJ,
 Together, imports) land with Phase 6/7 wiring on top of this shell.
+
+## Phase 6 — platform integration (2026-12-15)
+
+| Item | Evidence | Label |
+|---|---|---|
+| Single-instance: early probe (250 ms budget) forwards argv lines to the running instance over `\\.\pipe\moodify-musicplayer-<user>[-<profile>]`; server raises the window (`show_window`) and routes `moodify://` / Discord-callback / `--notification-id=` args; profile (`MOODIFY_PROFILE`/`CLAUDECODE`) also isolates data dir + settings root | live windowed test: first instance stayed alive (title "Moodify"), second launch printed "Forwarded launch…" and exited 0 in 31 ms, third launch after kill started normally | checked in app |
+| SMTC (Windows.Media.SystemMediaTransportControls via interop `GetForWindow`): display (title/artist/album + PNG thumbnail file), playback status, timeline (1 s publish cadence), shuffle/repeat; button/seek/shuffle/repeat events marshalled to the UI thread as actions; Start Menu shortcut with AppUserModelID `Novencry.Moodify` created/stamped once (deletion respected) | `moodify-ui::platform::SmtcSession`; exercised implicitly by the windowed launch test with a restored session track (no crash/hang); flyout interaction not driven headlessly | code only |
+| Toast notifications: XML builder (escape incl. newline→space, silent audio per `moodify/notifications/silent` default on, art image), WinRT `ToastNotificationManager` show after shortcut registration; update-available posts a real toast; `--notification-id=<base64url>` launch-arg codec mirrors `NotificationService` | XML/launch-arg unit tests (4 platform tests); live toast delivery depends on shell registration and was not forced during checks | automated (builders) / code only (delivery) |
+| Updater flow: startup check (4 s-equivalent: on setup, gated by `moodify/autoUpdateCheck` default on, repo `moodify/updateRepo` override → `Novencry/Moodify-Music-Streaming-plaform`), Settings check/download/install buttons, `MoodifyUpdater.exe --install-dir <dir> --from-app` detached launch then app close; NSIS setup asset fallback recognised by filename | `updates` client (Phase 4) + App spawns/handlers; version caveat below | code only |
+| NSIS installer: `rust/packaging/Moodify.nsi` (adapted from `setup/Moodify.nsi`: running-app guard + helper kill + uninstall hygiene retained, VC++ redist step dropped for static CRT) and `packaging/stage.ps1` (release exe + pinned tools from `assets\tools\` into `rust\dist\stage`) | files written; `makensis` is not installed on this machine, so no installer was compiled here | code only |
+| Discord live loop: background thread connects `discord-ipc-0..9`, v1 handshake, SET_ACTIVITY on track change (timestamps from track start epoch), PING→PONG, reconnect backoff; enable toggle `discord/enabled` (default on) | loop compiles and ran during the windowed launch tests (no Discord client present → quiet retry); activity visible only with a Discord client | code only |
+| Discord OAuth: PKCE begin-auth (verifier/state in secret store, `discord-<id>` protocol handler registered in HKCU), browser open via host command, callback routed from launch args (state check, code exchange at `discord.com/api/oauth2/token`, tokens persisted, `/users/@me` account labels + avatar URL rules ported), sign-out clears secrets/settings | builders + exchange code paths compile; full browser round-trip needs a manual check | code only |
+| TTS: SAPI5 SpVoice background-thread speaker (DJ OS-voice fallback port) + Settings "Test voice" button | compiles; not invoked during automated checks (would emit audio) | code only |
+| `moodify://playlist/…` import: launch-arg routing + Library page paste-import (creates playlist, adds tracks, refreshes snapshot) | codec from Phase 2; UI path compiled, snapshot re-verified | code only (import interaction) |
+| Gate | fmt/clippy `-D warnings`/`cargo test --workspace` (144 tests) green; headless snapshot + AccessKit re-verified after integration | automated |
+
+Deviations: the Rust binary reports version 0.1.0, so the update check
+against C++ releases (3.7.1) will offer an update until the Rust release
+train adopts the shared versioning — the machinery is asset-based
+(`MoodifyUpdater.exe` payload / NSIS fallback) and installs whatever the
+release carries. SMTC thumbnails use fetched artwork pixels when
+available (placeholder PNG otherwise, refreshed when art arrives).
+Notification inbox UI (bell popover) remains Phase 7; activation clicks
+currently toast the notification id.

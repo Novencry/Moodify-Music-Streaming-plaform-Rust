@@ -61,7 +61,18 @@ impl MoodifyApp {
 
     pub(crate) fn render_backdrop(&mut self, ctx: &mut Context, info: &FrameInfo) {
         let pending = std::mem::take(&mut self.pending_textures);
+        let current_art_url = self
+            .current_track()
+            .map(|t| t.artwork_url.trim().to_string())
+            .unwrap_or_default();
         for artwork in pending {
+            self.artwork_pixels.insert(
+                artwork.url.clone(),
+                (artwork.width, artwork.height, artwork.rgba.clone()),
+            );
+            if artwork.url == current_art_url && !current_art_url.is_empty() {
+                self.smtc_artwork_dirty = true;
+            }
             let id = ctx.add_image(artwork.width, artwork.height, artwork.rgba);
             self.textures.insert(artwork.url.clone(), id);
         }
@@ -329,6 +340,22 @@ impl MoodifyApp {
         ui.strong("Playlists");
         ui.space(4.0);
         self.playlist_buttons(ui);
+        ui.space(12.0);
+        ui.strong("Import from share link");
+        ui.space(4.0);
+        ui.horizontal(|ui| {
+            let _link = ui.search_field(
+                &mut self.share_import_text,
+                "Paste a moodify:// playlist link",
+            );
+            if ui.button("Import").clicked() {
+                let link = self.share_import_text.trim().to_string();
+                if !link.is_empty() {
+                    self.share_import_text.clear();
+                    self.handle_share_link(&link);
+                }
+            }
+        });
     }
 
     fn render_playlist(&mut self, ui: &mut Ui) {
@@ -491,6 +518,100 @@ impl MoodifyApp {
                     .set_f64(&format!("eq/band{i}"), self.eq_bands[i]);
                 self.apply_mix();
             }
+        }
+        ui.space(10.0);
+        ui.strong("Updates");
+        ui.caption(&format!(
+            "Moodify {}",
+            moodify_clients::updates::current_version()
+        ));
+        if !self.update_status.is_empty() {
+            ui.caption(&self.update_status.clone());
+        }
+        ui.horizontal(|ui| {
+            if self.update_busy {
+                ui.caption("Working…");
+            } else if self.downloaded_update.is_some() {
+                if ui.button("Install update").clicked() {
+                    self.pending_install = true;
+                }
+            } else if self.update_available.is_some() {
+                if ui.button("Download update").clicked() {
+                    self.spawn_update_download();
+                }
+            } else if ui.button("Check for updates").clicked() {
+                self.spawn_update_check();
+            }
+        });
+        let mut auto_update = self
+            .settings
+            .get_bool("moodify/autoUpdateCheck")
+            .unwrap_or(true);
+        if ui
+            .toggle(&mut auto_update, "Check for updates automatically")
+            .changed()
+        {
+            self.settings
+                .set_bool("moodify/autoUpdateCheck", auto_update);
+        }
+        ui.space(10.0);
+
+        ui.strong("Discord rich presence");
+        let mut discord_on = self.discord_enabled;
+        if ui
+            .toggle(&mut discord_on, "Show what you're listening to on Discord")
+            .changed()
+        {
+            self.set_discord_enabled(discord_on);
+        }
+        ui.caption("Discord Application ID");
+        let resp = ui.search_field(&mut self.discord_app_id, "Discord Application ID");
+        if resp.changed() {
+            let value = self.discord_app_id.trim().to_string();
+            self.settings.set_string("discord/applicationId", &value);
+            if self.discord_enabled {
+                self.set_discord_enabled(false);
+                self.set_discord_enabled(true);
+            }
+        }
+        ui.horizontal(|ui| {
+            if self.discord_account.is_empty() {
+                if ui.button("Sign in with Discord").clicked() {
+                    if let Some(url) = self.prepare_discord_auth() {
+                        ui.ctx
+                            .host_commands
+                            .push(rust_glass::context::HostCommand::OpenUrl(url));
+                    }
+                }
+            } else {
+                ui.caption(&format!("Signed in as {}", self.discord_account.clone()));
+                if ui.button("Sign out").clicked() {
+                    self.sign_out_discord();
+                }
+            }
+        });
+        if !self.discord_status.is_empty() {
+            ui.caption(&self.discord_status.clone());
+        }
+        ui.space(10.0);
+
+        ui.strong("Notifications");
+        let mut silent = self
+            .settings
+            .get_bool("moodify/notifications/silent")
+            .unwrap_or(true);
+        if ui.toggle(&mut silent, "Silent notifications").changed() {
+            self.settings
+                .set_bool("moodify/notifications/silent", silent);
+        }
+        ui.caption("Silent toasts don't ping — they appear without sound");
+        ui.space(10.0);
+
+        ui.strong("Voice");
+        if ui.button("Test voice").clicked() {
+            crate::platform::speak_text_async(
+                "Moodify voice test. Your DJ lines will play here.".into(),
+            );
         }
         ui.space(10.0);
         ui.caption("Diagnostics are anonymous (counts only) and queue locally until an endpoint is configured.");

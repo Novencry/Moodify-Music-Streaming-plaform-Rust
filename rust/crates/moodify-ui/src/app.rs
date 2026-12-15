@@ -18,6 +18,7 @@ use moodify_audio::engine::{AudioEngine, EngineEvent, EngineSource, EngineStart}
 use moodify_audio::resolver::{FailureDecision, FailurePolicy, ResolvedAudio, Resolver};
 use moodify_audio::ytdlp;
 use moodify_clients::lyrics::{race_lyrics, CacheEntry, LyricsCache, LyricsHit, LyricsQuery};
+use moodify_clients::updates::ReleaseUpdate;
 use moodify_core::history::{app_data_dir, load_play_history_file, save_play_history_file};
 use moodify_core::session::{
     load_playback_session_file, save_playback_session_file, PlaybackSession,
@@ -25,10 +26,11 @@ use moodify_core::session::{
 use moodify_core::{track_key, PlaybackQueue, RepeatMode, Track};
 use moodify_storage::{ListeningStats, LocalLibrary, LocalPlaylist, SettingsStore, TopTrack};
 use rust_glass::prelude::*;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +53,10 @@ pub struct AppOptions {
     /// Overrides the registry settings root (headless checks use a
     /// dedicated test root so the real tree is never touched).
     pub settings_root: Option<String>,
+    /// Arguments this process was launched with (`moodify://` links,
+    /// Discord OAuth callbacks, `--notification-id=…`); processed on
+    /// the first frame like forwarded launches.
+    pub launch_args: Vec<String>,
 }
 
 pub(crate) struct LibrarySnapshotData {
@@ -84,6 +90,10 @@ pub(crate) enum AppEvent {
         title: String,
         result: Result<PathBuf, String>,
     },
+    ExternalLaunch(Vec<String>),
+    UpdateChecked(Result<Option<ReleaseUpdate>, String>),
+    UpdateDownloaded(Result<PathBuf, String>),
+    DiscordAuthDone(Result<String, String>),
 }
 
 #[derive(Clone, Debug)]
@@ -180,6 +190,41 @@ pub struct MoodifyApp {
     diagnostics_started: bool,
     diagnostics_flushed: bool,
     install_id: String,
+
+    // Phase 6 platform integration.
+    launch_args_pending: Vec<String>,
+    waker: Option<rust_glass::Waker>,
+    server_started: bool,
+    pub(crate) foreground_pending: bool,
+    hwnd: isize,
+    smtc: Option<crate::platform::SmtcSession>,
+    smtc_tx: crate::platform::SmtcSender,
+    smtc_rx: mpsc::Receiver<crate::platform::SmtcAction>,
+    smtc_failed: bool,
+    smtc_track_key: String,
+    smtc_last_playing: Option<bool>,
+    smtc_last_pos_ms: i64,
+    smtc_last_dur_ms: i64,
+    smtc_last_shuffle_repeat: (bool, i32),
+    pub(crate) smtc_artwork_dirty: bool,
+    pub(crate) artwork_pixels: HashMap<String, (u32, u32, Vec<u8>)>,
+    track_started_epoch: i64,
+
+    pub(crate) discord_enabled: bool,
+    pub(crate) discord_app_id: String,
+    pub(crate) discord_account: String,
+    pub(crate) discord_status: String,
+    discord_tx: Option<mpsc::Sender<String>>,
+    discord_nonce: u64,
+
+    pub(crate) update_available: Option<ReleaseUpdate>,
+    pub(crate) update_status: String,
+    pub(crate) update_busy: bool,
+    pub(crate) downloaded_update: Option<PathBuf>,
+    pub(crate) pending_install: bool,
+
+    pub(crate) share_import_text: String,
+    pub(crate) pending_notification_id: Option<String>,
 }
 
 pub(crate) fn format_time_ms(ms: i64) -> String {
@@ -389,6 +434,8 @@ impl MoodifyApp {
         }
 
         let (tx, rx) = mpsc::channel::<AppEvent>();
+        let (smtc_tx_raw, smtc_rx) = mpsc::channel::<crate::platform::SmtcAction>();
+        let smtc_tx = Arc::new(Mutex::new(smtc_tx_raw));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -397,6 +444,14 @@ impl MoodifyApp {
         let liked = library.liked_tracks();
         let liked_keys: HashSet<String> =
             liked.iter().map(|t| track_key(t).to_lowercase()).collect();
+        let discord_enabled = settings.get_bool("discord/enabled").unwrap_or(true);
+        let discord_app_id = settings
+            .get_string("discord/applicationId")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| moodify_clients::discord::DEFAULT_APPLICATION_ID.to_string());
+        let discord_account = settings
+            .get_string("discord/accountName")
+            .unwrap_or_default();
 
         MoodifyApp {
             data_dir,
@@ -467,6 +522,36 @@ impl MoodifyApp {
             diagnostics_started: false,
             diagnostics_flushed: false,
             install_id: String::new(),
+            launch_args_pending: options.launch_args.clone(),
+            waker: None,
+            server_started: false,
+            foreground_pending: false,
+            hwnd: 0,
+            smtc: None,
+            smtc_tx,
+            smtc_rx,
+            smtc_failed: false,
+            smtc_track_key: String::new(),
+            smtc_last_playing: None,
+            smtc_last_pos_ms: -1,
+            smtc_last_dur_ms: -1,
+            smtc_last_shuffle_repeat: (false, -1),
+            smtc_artwork_dirty: false,
+            artwork_pixels: HashMap::new(),
+            track_started_epoch: 0,
+            discord_enabled,
+            discord_app_id,
+            discord_account,
+            discord_status: String::new(),
+            discord_tx: None,
+            discord_nonce: 0,
+            update_available: None,
+            update_status: String::new(),
+            update_busy: false,
+            downloaded_update: None,
+            pending_install: false,
+            share_import_text: String::new(),
+            pending_notification_id: None,
         }
     }
 
@@ -956,6 +1041,7 @@ impl MoodifyApp {
     }
 
     fn begin_track(&mut self, track: Track, base_ms: i64) {
+        self.track_started_epoch = moodify_storage::library::now_secs() - base_ms / 1000;
         self.stats.record_start(&track);
         self.record_history(&track);
         self.spawn_lyrics(&track);
@@ -1353,6 +1439,72 @@ impl MoodifyApp {
                     Ok(_) => self.toast(format!("Downloaded {title}")),
                     Err(err) => self.toast(format!("Download failed for {title}: {err}")),
                 },
+                AppEvent::ExternalLaunch(lines) => {
+                    self.handle_external_lines(lines);
+                }
+                AppEvent::UpdateChecked(result) => {
+                    self.update_busy = false;
+                    match result {
+                        Ok(Some(release)) => {
+                            self.update_status = format!(
+                                "Update available: {} — download it from Settings.",
+                                release.tag
+                            );
+                            let launch = crate::platform::notification_launch_argument(&format!(
+                                "update:{}",
+                                release.tag
+                            ));
+                            self.spawn_toast_show(
+                                "Moodify update available".into(),
+                                format!("Version {} is ready to install", release.tag),
+                                launch,
+                            );
+                            self.toast(format!(
+                                "Moodify {} is available — see Settings to install",
+                                release.tag
+                            ));
+                            self.update_available = Some(release);
+                        }
+                        Ok(None) => {
+                            self.update_status = format!(
+                                "You're up to date (v{}).",
+                                moodify_clients::updates::current_version()
+                            );
+                        }
+                        Err(err) => {
+                            self.update_status = format!("Update check failed: {err}");
+                        }
+                    }
+                }
+                AppEvent::UpdateDownloaded(result) => {
+                    self.update_busy = false;
+                    match result {
+                        Ok(path) => {
+                            self.update_status =
+                                "Update downloaded — press Install update to apply it.".into();
+                            self.downloaded_update = Some(path);
+                        }
+                        Err(err) => {
+                            self.update_status = format!("Update download failed: {err}");
+                            self.toast(format!("Update download failed: {err}"));
+                        }
+                    }
+                }
+                AppEvent::DiscordAuthDone(result) => match result {
+                    Ok(name) => {
+                        self.discord_account = name.clone();
+                        self.discord_status = "Connected to Discord.".into();
+                        self.toast(if name.is_empty() {
+                            "Connected to Discord".to_string()
+                        } else {
+                            format!("Connected to Discord as {name}")
+                        });
+                    }
+                    Err(err) => {
+                        self.discord_status = err.clone();
+                        self.toast(err);
+                    }
+                },
             }
         }
     }
@@ -1419,6 +1571,606 @@ impl MoodifyApp {
             self.save_session_async();
         }
     }
+
+    // -- Phase 6: external launches, SMTC, Discord, updater ----------------
+
+    fn handle_external_lines(&mut self, lines: Vec<String>) {
+        self.foreground_pending = true;
+        for raw in lines {
+            let arg = raw.trim().to_string();
+            if arg.is_empty() {
+                continue;
+            }
+            if arg.starts_with("moodify://") {
+                self.handle_share_link(&arg);
+            } else if arg.starts_with("discord-") && arg.contains(":/authorize/callback") {
+                self.handle_discord_callback(&arg);
+            } else if let Some(id) = crate::platform::notification_id_from_launch_argument(&arg) {
+                self.pending_notification_id = Some(id.clone());
+                self.toast(format!("Opening notification: {id}"));
+            }
+        }
+    }
+
+    pub(crate) fn handle_share_link(&mut self, link: &str) {
+        match moodify_storage::decode_share_link(link) {
+            Ok(shared) => {
+                let title = shared.title.clone();
+                let tracks: Vec<Track> = shared
+                    .tracks
+                    .iter()
+                    .map(moodify_storage::track_from_shared)
+                    .collect();
+                let count = tracks.len();
+                let toast_title = title.clone();
+                self.spawn_library_write(move |library| {
+                    let id = library.create_playlist(&title, "");
+                    if id > 0 {
+                        library.add_tracks(id, &tracks);
+                    }
+                });
+                self.toast(format!(
+                    "Imported playlist \"{toast_title}\" ({count} songs)"
+                ));
+            }
+            Err(err) => self.toast(format!("Could not open share link: {err}")),
+        }
+    }
+
+    fn poll_smtc_actions(&mut self) {
+        while let Ok(action) = self.smtc_rx.try_recv() {
+            self.apply_smtc_action(action);
+        }
+    }
+
+    fn apply_smtc_action(&mut self, action: crate::platform::SmtcAction) {
+        use crate::platform::SmtcAction;
+        match action {
+            SmtcAction::Play => {
+                if !self.want_playing {
+                    self.toggle_play_pause();
+                }
+            }
+            SmtcAction::Pause | SmtcAction::Stop => {
+                if self.want_playing {
+                    self.toggle_play_pause();
+                }
+            }
+            SmtcAction::Previous => self.previous_track(),
+            SmtcAction::Next => self.next_track(),
+            SmtcAction::FastForward => {
+                let duration_ms = self.current_duration_ms();
+                let target_secs =
+                    (self.current_position_ms / 1000 + 10).min((duration_ms / 1000).max(0));
+                self.seek_to_ms(target_secs * 1000);
+            }
+            SmtcAction::Rewind => {
+                self.seek_to_ms((self.current_position_ms - 10_000).max(0));
+            }
+            SmtcAction::Seek(ms) => self.seek_to_ms(ms.max(0)),
+            SmtcAction::SetShuffle(on) => {
+                if self.shuffle != on {
+                    self.set_shuffle(on);
+                }
+            }
+            SmtcAction::SetRepeat(mode) => {
+                let target = RepeatMode::from_i32(mode);
+                if self.repeat != target {
+                    self.set_repeat(target);
+                }
+            }
+        }
+    }
+
+    fn smtc_thumbnail_path(&self, track: &Track) -> Option<PathBuf> {
+        let dir = self.data_dir.join("cache").join("smtc");
+        std::fs::create_dir_all(&dir).ok()?;
+        let key_src = format!("{}|{}|{}", track.cover_key, track.title, track.artist);
+        let digest = Sha256::digest(key_src.as_bytes());
+        let hash: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let path = dir.join(format!("{hash}.png"));
+        let pixels = if !track.artwork_url.is_empty() {
+            self.artwork_pixels.get(track.artwork_url.trim()).cloned()
+        } else {
+            None
+        };
+        let (width, height, rgba) = match pixels {
+            Some(pixels) => pixels,
+            None => {
+                let key = if track.cover_key.is_empty() {
+                    track_key(track)
+                } else {
+                    track.cover_key.clone()
+                };
+                placeholder_rgba(&key)
+            }
+        };
+        let image = image::RgbaImage::from_raw(width, height, rgba)?;
+        let resized = image::DynamicImage::ImageRgba8(image).resize(
+            256,
+            256,
+            image::imageops::FilterType::Triangle,
+        );
+        resized.save(&path).ok()?;
+        Some(path)
+    }
+
+    fn publish_discord_activity(&mut self, track: &Track) {
+        let Some(tx) = &self.discord_tx else { return };
+        self.discord_nonce = self.discord_nonce.wrapping_add(1);
+        let payload = crate::discord_loop::activity_payload(
+            &track.title,
+            &track.artist,
+            &track.album,
+            self.track_started_epoch,
+            &track.artwork_url,
+            track.duration_sec,
+            self.discord_nonce,
+        );
+        let _ = tx.send(payload);
+    }
+
+    fn publish_platform_state(&mut self) {
+        let track = self.current_track();
+        let key_now = track
+            .as_ref()
+            .map(|t| format!("{}|{}", track_key(t), t.id))
+            .unwrap_or_default();
+        let playing = self.want_playing && self.loaded_generation != 0;
+
+        if self.smtc.is_none() && !self.smtc_failed && track.is_some() && self.hwnd != 0 {
+            match crate::platform::smtc_ensure(self.hwnd, &self.settings, &self.smtc_tx) {
+                Some(session) => {
+                    self.smtc = Some(session);
+                    self.smtc_track_key.clear();
+                    self.smtc_last_shuffle_repeat = (false, -1);
+                }
+                None => self.smtc_failed = true,
+            }
+        }
+
+        let track_changed = key_now != self.smtc_track_key;
+        if track_changed || self.smtc_artwork_dirty {
+            self.smtc_artwork_dirty = false;
+            if let Some(session) = &self.smtc {
+                if let Some(current) = &track {
+                    let thumb = self.smtc_thumbnail_path(current);
+                    if !session.publish_display(
+                        &current.title,
+                        &current.artist,
+                        &current.album,
+                        thumb.as_deref(),
+                    ) {
+                        self.smtc = None;
+                        self.smtc_failed = true;
+                    }
+                }
+            }
+            if track_changed {
+                self.smtc_track_key = key_now.clone();
+                self.smtc_last_playing = None;
+                self.smtc_last_pos_ms = -1;
+                self.smtc_last_dur_ms = -1;
+                if let Some(current) = &track {
+                    self.publish_discord_activity(current);
+                }
+            }
+        }
+
+        let mut session_died = false;
+        if let Some(session) = &self.smtc {
+            if self.smtc_last_playing != Some(playing) {
+                if session.publish_status(track.is_some(), playing) {
+                    self.smtc_last_playing = Some(playing);
+                } else {
+                    session_died = true;
+                }
+            }
+            if !session_died {
+                let shuffle_repeat = (self.shuffle, self.repeat.as_i32());
+                if shuffle_repeat != self.smtc_last_shuffle_repeat
+                    && session.publish_shuffle_repeat(shuffle_repeat.0, shuffle_repeat.1)
+                {
+                    self.smtc_last_shuffle_repeat = shuffle_repeat;
+                }
+            }
+        }
+        if session_died {
+            self.smtc = None;
+            self.smtc_failed = true;
+        }
+
+        if playing && self.smtc.is_some() {
+            let position = self.current_position_ms;
+            let duration = self.current_duration_ms();
+            if duration > 0
+                && ((position - self.smtc_last_pos_ms).abs() >= 1000
+                    || duration != self.smtc_last_dur_ms)
+            {
+                let ok = self
+                    .smtc
+                    .as_ref()
+                    .map(|session| session.publish_timeline(position, duration))
+                    .unwrap_or(false);
+                if ok {
+                    self.smtc_last_pos_ms = position;
+                    self.smtc_last_dur_ms = duration;
+                } else {
+                    self.smtc = None;
+                    self.smtc_failed = true;
+                }
+            }
+        }
+    }
+
+    fn start_discord_loop(&mut self) {
+        if self.discord_tx.is_some() {
+            return;
+        }
+        let (tx, rx) = crate::discord_loop::cmd_sender();
+        crate::discord_loop::spawn_loop(self.discord_app_id.clone(), rx);
+        self.discord_tx = Some(tx);
+    }
+
+    pub(crate) fn set_discord_enabled(&mut self, on: bool) {
+        self.discord_enabled = on;
+        self.settings.set_bool("discord/enabled", on);
+        if on {
+            self.start_discord_loop();
+        } else {
+            self.discord_tx = None;
+        }
+    }
+
+    pub(crate) fn prepare_discord_auth(&mut self) -> Option<String> {
+        if self.discord_app_id.trim().is_empty() {
+            self.discord_status = "Set a Discord Application ID first.".into();
+            return None;
+        }
+        let verifier = crate::platform::random_auth_string(64);
+        let state = crate::platform::random_auth_string(32);
+        moodify_storage::secrets::write_secret(&self.settings, "discord/authVerifier", &verifier);
+        moodify_storage::secrets::write_secret(&self.settings, "discord/authState", &state);
+        crate::platform::register_discord_protocol_handler(&self.discord_app_id);
+        let challenge =
+            moodify_storage::b64::encode_url_no_pad(&Sha256::digest(verifier.as_bytes()));
+        self.discord_status = "Opening your browser so you can authorize Discord…".into();
+        Some(moodify_clients::discord::authorize_url(
+            &self.discord_app_id,
+            &state,
+            &challenge,
+        ))
+    }
+
+    pub(crate) fn sign_out_discord(&mut self) {
+        for key in [
+            "discord/accessToken",
+            "discord/refreshToken",
+            "discord/authVerifier",
+            "discord/authState",
+        ] {
+            moodify_storage::secrets::remove_secret(&self.settings, key);
+        }
+        for key in [
+            "discord/tokenApplicationId",
+            "discord/expiresAt",
+            "discord/accountName",
+            "discord/accountUsername",
+            "discord/accountAvatarUrl",
+        ] {
+            self.settings.remove(key);
+        }
+        self.discord_account.clear();
+        self.discord_status = "Signed out of Discord.".into();
+        self.toast("Signed out of Discord");
+    }
+
+    fn handle_discord_callback(&mut self, arg: &str) {
+        let query = arg.split_once('?').map(|(_, q)| q).unwrap_or("");
+        let mut params: HashMap<String, String> = HashMap::new();
+        for pair in query.split('&') {
+            if let Some((key, value)) = pair.split_once('=') {
+                params.insert(percent_decode(key), percent_decode(value));
+            }
+        }
+        let stored_state =
+            moodify_storage::secrets::read_secret(&self.settings, "discord/authState");
+        let verifier =
+            moodify_storage::secrets::read_secret(&self.settings, "discord/authVerifier");
+        let code = params.get("code").cloned().unwrap_or_default();
+        let state_ok = !stored_state.is_empty()
+            && params.get("state").map(|s| s.as_str()) == Some(stored_state.as_str());
+        if code.is_empty() || !state_ok || verifier.is_empty() {
+            moodify_storage::secrets::remove_secret(&self.settings, "discord/authVerifier");
+            moodify_storage::secrets::remove_secret(&self.settings, "discord/authState");
+            let detail = params
+                .get("error_description")
+                .or_else(|| params.get("error"))
+                .cloned()
+                .unwrap_or_else(|| {
+                    "authorization state mismatch — start the sign-in again from Settings."
+                        .to_string()
+                });
+            self.discord_status = format!("Discord authorization failed: {detail}");
+            self.toast(format!("Discord authorization failed: {detail}"));
+            return;
+        }
+        self.discord_status = "Exchanging the Discord authorization code…".into();
+        let Some(runtime) = &self.runtime else { return };
+        let app_id = self.discord_app_id.clone();
+        let settings = self.settings.clone();
+        let tx = self.tx.clone();
+        let pending = self.pending.clone();
+        pending.fetch_add(1, Ordering::Relaxed);
+        runtime.spawn(async move {
+            let result = exchange_discord_code(settings.clone(), &app_id, &code, &verifier).await;
+            moodify_storage::secrets::remove_secret(&settings, "discord/authVerifier");
+            moodify_storage::secrets::remove_secret(&settings, "discord/authState");
+            let _ = tx.send(AppEvent::DiscordAuthDone(result));
+            pending.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+
+    pub(crate) fn spawn_update_check(&mut self) {
+        if self.update_busy {
+            return;
+        }
+        let Some(runtime) = &self.runtime else {
+            self.toast("Background tasks unavailable");
+            return;
+        };
+        self.update_busy = true;
+        self.update_status = "Checking for updates…".into();
+        let repo = self
+            .settings
+            .get_string("moodify/updateRepo")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Novencry/Moodify-Music-Streaming-plaform".to_string());
+        let tx = self.tx.clone();
+        let pending = self.pending.clone();
+        pending.fetch_add(1, Ordering::Relaxed);
+        runtime.spawn(async move {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .unwrap_or_default();
+            let result = moodify_clients::updates::check_for_updates(&client, &repo).await;
+            let _ = tx.send(AppEvent::UpdateChecked(result));
+            pending.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+
+    pub(crate) fn spawn_update_download(&mut self) {
+        let Some(update) = self.update_available.clone() else {
+            return;
+        };
+        let Some(runtime) = &self.runtime else {
+            self.toast("Background tasks unavailable");
+            return;
+        };
+        self.update_busy = true;
+        self.update_status = "Downloading update…".into();
+        let file_name = update
+            .download_url
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("MoodifyUpdater.exe")
+            .to_string();
+        let path = std::env::temp_dir().join(file_name);
+        let tx = self.tx.clone();
+        let pending = self.pending.clone();
+        pending.fetch_add(1, Ordering::Relaxed);
+        runtime.spawn(async move {
+            let fetched = async {
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(120))
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let bytes = client
+                    .get(&update.download_url)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .bytes()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let write_path = path.clone();
+                tokio::task::spawn_blocking(move || std::fs::write(&write_path, &bytes))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                Ok::<PathBuf, String>(path)
+            }
+            .await;
+            let _ = tx.send(AppEvent::UpdateDownloaded(fetched));
+            pending.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+
+    fn launch_updater(&self) -> bool {
+        let Some(path) = &self.downloaded_update else {
+            return false;
+        };
+        let is_updater = path
+            .file_name()
+            .map(|n| {
+                n.to_string_lossy()
+                    .to_lowercase()
+                    .ends_with("moodifyupdater.exe")
+            })
+            .unwrap_or(false);
+        let mut command = std::process::Command::new(path);
+        if is_updater {
+            if let Some(dir) = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
+            {
+                command.arg("--install-dir").arg(dir).arg("--from-app");
+            }
+        }
+        command.spawn().is_ok()
+    }
+
+    fn spawn_toast_show(&self, title: String, subtitle: String, launch_arg: String) {
+        let Some(runtime) = &self.runtime else { return };
+        let settings = self.settings.clone();
+        let pending = self.pending.clone();
+        pending.fetch_add(1, Ordering::Relaxed);
+        runtime.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::platform::show_toast(&settings, &title, &subtitle, &launch_arg, None);
+            })
+            .await;
+            pending.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(value) = u8::from_str_radix(hex, 16) {
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Discord authorization-code exchange + account fetch (port of
+/// `exchangeCode`/`fetchAccount`): persists tokens to the secret store
+/// and account labels to settings, returns the display name.
+async fn exchange_discord_code(
+    settings: SettingsStore,
+    application_id: &str,
+    code: &str,
+    verifier: &str,
+) -> Result<String, String> {
+    use serde_json::Value;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        (
+            "redirect_uri",
+            &moodify_clients::discord::redirect_uri_for(application_id),
+        ),
+        ("client_id", application_id),
+        ("code_verifier", verifier),
+    ];
+    let value: Value = client
+        .post(moodify_clients::discord::TOKEN_URL)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    let access_token = value
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    if access_token.is_empty() {
+        return Err(format!("Discord token exchange failed: {value}"));
+    }
+    let refresh_token = value
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let expires_in = value
+        .get("expires_in")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    moodify_storage::secrets::write_secret(&settings, "discord/accessToken", &access_token);
+    if !refresh_token.is_empty() {
+        moodify_storage::secrets::write_secret(&settings, "discord/refreshToken", &refresh_token);
+    }
+    settings.set_string("discord/tokenApplicationId", application_id);
+    if expires_in > 0 {
+        settings.set_i64(
+            "discord/expiresAt",
+            moodify_storage::library::now_secs() + expires_in,
+        );
+    }
+    // Account label (best-effort, like the C++).
+    let mut account_name = String::new();
+    if let Ok(user) = client
+        .get(moodify_clients::discord::USER_URL)
+        .bearer_auth(&access_token)
+        .send()
+        .await
+    {
+        if let Ok(user) = user.json::<Value>().await {
+            let username = user
+                .get("username")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let display = user
+                .get("global_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            account_name = if display.is_empty() {
+                username.to_string()
+            } else {
+                display.to_string()
+            };
+            settings.set_string("discord/accountName", &account_name);
+            settings.set_string("discord/accountUsername", username);
+            let avatar_url = discord_avatar_url(&user);
+            if !avatar_url.is_empty() {
+                settings.set_string("discord/accountAvatarUrl", &avatar_url);
+            }
+        }
+    }
+    Ok(account_name)
+}
+
+fn discord_avatar_url(user: &serde_json::Value) -> String {
+    let id = user.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+    if id.is_empty() {
+        return String::new();
+    }
+    let avatar = user
+        .get("avatar")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    if !avatar.is_empty() {
+        let extension = if avatar.starts_with("a_") {
+            "gif"
+        } else {
+            "png"
+        };
+        format!("https://cdn.discordapp.com/avatars/{id}/{avatar}.{extension}?size=256")
+    } else {
+        let discriminator = user
+            .get("discriminator")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let index = if discriminator > 0 {
+            discriminator % 6
+        } else {
+            (id.parse::<i64>().unwrap_or(0) >> 22) % 6
+        };
+        format!("https://cdn.discordapp.com/embed/avatars/{index}.png")
+    }
 }
 
 impl Default for MoodifyApp {
@@ -1461,12 +2213,65 @@ impl App for MoodifyApp {
         if !self.recovery_notice.is_empty() && self.pending_toast.is_none() {
             self.pending_toast = Some(self.recovery_notice.clone());
         }
+
+        // Phase 6: single-instance forwarder server (wakes the UI via
+        // the rust-glass waker), Discord presence loop, update check.
+        self.waker = ctx.waker();
+        if !crate::platform::allow_multiple_instances() && !self.server_started {
+            self.server_started = true;
+            let tx = self.tx.clone();
+            let waker = self.waker.clone();
+            crate::platform::start_single_instance_server(move |lines| {
+                let _ = tx.send(AppEvent::ExternalLaunch(lines));
+                if let Some(waker) = &waker {
+                    waker.wake();
+                }
+            });
+        }
+        if self.discord_enabled {
+            self.start_discord_loop();
+        }
+        if self
+            .settings
+            .get_bool("moodify/autoUpdateCheck")
+            .unwrap_or(true)
+        {
+            self.spawn_update_check();
+        }
+    }
+
+    fn window_created(&mut self, window: &rust_glass::winit::window::Window) {
+        use rust_glass::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = window.window_handle() {
+            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                self.hwnd = win32.hwnd.get();
+            }
+        }
     }
 
     fn update(&mut self, ctx: &mut Context, info: &FrameInfo) {
         self.poll_bridge();
         self.poll_engine();
         self.poll_timers();
+        if !self.launch_args_pending.is_empty() {
+            let lines = std::mem::take(&mut self.launch_args_pending);
+            self.handle_external_lines(lines);
+        }
+        self.poll_smtc_actions();
+        self.publish_platform_state();
+        if self.foreground_pending {
+            self.foreground_pending = false;
+            ctx.show_window();
+        }
+        if self.pending_install {
+            self.pending_install = false;
+            if self.launch_updater() {
+                ctx.host_commands
+                    .push(rust_glass::context::HostCommand::Close);
+            } else {
+                self.toast("Could not start the installer");
+            }
+        }
 
         if self.page_fade_start < 0.0 {
             self.page_fade_start = ctx.time;
@@ -1543,6 +2348,7 @@ mod tests {
                 r"Software\MoodifyRustPortTest\UiTest{}",
                 std::process::id()
             )),
+            launch_args: Vec::new(),
         });
         assert!(app.library.available());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1589,6 +2395,7 @@ mod tests {
                 r"Software\MoodifyRustPortTest\UiPlay{}",
                 std::process::id()
             )),
+            launch_args: Vec::new(),
         });
         let track = Track {
             title: "Tone".into(),

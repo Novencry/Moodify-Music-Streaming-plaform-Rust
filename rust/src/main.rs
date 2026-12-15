@@ -85,16 +85,28 @@ fn main() {
         }
     }
 
+    // Single-instance probe before constructing the app (mirrors the
+    // C++ early probe): forward this launch's arguments to the running
+    // instance and exit, so a second window never splits state.
+    let launch_args: Vec<String> = args.iter().skip(1).cloned().collect();
+    if !moodify_ui::platform::allow_multiple_instances()
+        && moodify_ui::platform::probe_and_forward(&launch_args)
+    {
+        println!("Forwarded launch to the running Moodify instance");
+        return;
+    }
+
     let options = Options {
         title: "Moodify".into(),
         size: (1280.0, 860.0),
         min_size: (900.0, 600.0),
         ..Default::default()
     };
-    let app_options = match &db_path {
+    let mut app_options = match &db_path {
         Some(db) => check_options(Some(db.clone())),
-        None => AppOptions::default(),
+        None => profile_options(),
     };
+    app_options.launch_args = launch_args;
     let _ = &audio_path;
     match run(options, MoodifyApp::with_options(app_options)) {
         Ok(()) => {}
@@ -183,6 +195,35 @@ fn accesskit_check(audio_path: Option<PathBuf>) -> i32 {
     }
 }
 
+/// Default options honoring `MOODIFY_PROFILE` / agent sessions
+/// (mirrors `dataProfile()` in the C++ main): a named profile gets its
+/// own data folder and settings root so it can never touch the real
+/// library.
+fn profile_options() -> AppOptions {
+    let profile = moodify_ui::platform::data_profile();
+    if profile.is_empty() {
+        return AppOptions::default();
+    }
+    let base = moodify_core::history::app_data_dir();
+    let dir_name = format!(
+        "{}-{profile}",
+        base.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "MusicPlayer".to_string())
+    );
+    let dir = base
+        .parent()
+        .map(|parent| parent.join(&dir_name))
+        .unwrap_or_else(|| PathBuf::from(&dir_name));
+    AppOptions {
+        db_path: Some(dir.join("moodify.db")),
+        stats_path: Some(dir.join("listening-stats.db")),
+        data_dir: Some(dir),
+        settings_root: Some(format!(r"Software\MusicPlayer\MusicPlayer-{profile}")),
+        launch_args: Vec::new(),
+    }
+}
+
 /// Options for headless app checks: an explicit `--db` copy wins;
 /// otherwise a throwaway temp database so checks never touch the
 /// user's real library.
@@ -202,6 +243,7 @@ fn check_options(db_path: Option<PathBuf>) -> AppOptions {
                 stats_path,
                 data_dir: parent,
                 settings_root: Some(settings_root),
+                launch_args: Vec::new(),
             }
         }
         None => {
@@ -212,6 +254,7 @@ fn check_options(db_path: Option<PathBuf>) -> AppOptions {
                 stats_path: Some(dir.join("listening-stats.db")),
                 data_dir: Some(dir),
                 settings_root: Some(settings_root),
+                launch_args: Vec::new(),
             }
         }
     }
