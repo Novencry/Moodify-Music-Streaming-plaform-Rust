@@ -1,0 +1,11 @@
+[package]
+name = "moodify-audio"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "cpal output, symphonia decode, DSP chain, yt-dlp resolver"
+
+[dependencies]
+cpal = "=0.16.0"
+symphonia = { version = "0.5", features = ["all"] }
+thiserror = "2"

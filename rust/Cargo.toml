@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/moodify-core",
+    "crates/moodify-storage",
+    "crates/moodify-audio",
+    "crates/moodify-clients",
+    "crates/moodify-ui",
+]
+default-members = ["."]
+
+[package]
+name = "moodify"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Moodify desktop player — Rust port (composition root)"
+
+[[bin]]
+name = "moodify"
+path = "src/main.rs"
+
+[dependencies]
+moodify-ui = { path = "crates/moodify-ui" }
+moodify-storage = { path = "crates/moodify-storage" }
+moodify-audio = { path = "crates/moodify-audio" }
+rust-glass = "=0.4.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 2

@@ -1,0 +1,9 @@
+[package]
+name = "moodify-clients"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Reqwest service clients (Spotify, YouTube, lyrics, charts, …)"
+
+[dependencies]
+# thiserror/reqwest arrive with the first client in Phase 4.
