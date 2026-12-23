@@ -1,0 +1,16 @@
+[package]
+name = "moodify-spotify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+moodify-proto = { path = "../moodify-proto" }
+moodify-audio-engine = { path = "../moodify-audio-engine" }
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+base64 = "0.22"
+ring = "0.17"
+flate2 = { version = "1", features = ["zlib-rs"] }

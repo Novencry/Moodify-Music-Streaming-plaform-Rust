@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/moodify-proto",
+    "crates/moodify-spotify",
+    "crates/moodify-audio-engine",
+    "crates/moodify-playback",
+    "crates/moodify-cli",
+    "crates/moodify-app",
+    # --- grafted from Moodify's Rust port (moodify-ui intentionally NOT
+    # included: the Rustify UI shell replaces it, saving the UI port) ---
+    "crates/moodify-core",
+    "crates/moodify-audio",
+    "crates/moodify-storage",
+    "crates/moodify-clients",
+    "crates/moodify-bridge",
+]
+
+[workspace.package]
+version = "0.1.7"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", features = ["json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }

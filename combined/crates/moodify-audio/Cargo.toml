@@ -1,0 +1,12 @@
+[package]
+name = "moodify-audio"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "yt-dlp resolver chain, search, download manager (combined tree: playback itself is moodify-audio-engine)"
+
+[dependencies]
+moodify-core = { path = "../moodify-core" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+serde_json = "1"
+thiserror = "2"

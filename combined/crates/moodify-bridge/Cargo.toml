@@ -1,0 +1,16 @@
+[package]
+name = "moodify-bridge"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Adapter between Moodify's multi-source backend (yt-dlp resolver, local files) and the combined UI/player Track model"
+
+[dependencies]
+moodify-core = { path = "../moodify-core" }
+moodify-audio = { path = "../moodify-audio" }
+moodify-storage = { path = "../moodify-storage" }
+moodify-clients = { path = "../moodify-clients" }
+moodify-spotify = { path = "../moodify-spotify" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

@@ -1,0 +1,13 @@
+[package]
+name = "moodify-playback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+moodify-spotify = { path = "../moodify-spotify" }
+moodify-bridge = { path = "../moodify-bridge" }
+moodify-audio-engine = { path = "../moodify-audio-engine" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
