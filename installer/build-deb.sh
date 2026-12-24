@@ -18,6 +18,10 @@ mkdir -p "$WORK/DEBIAN" \
          "$WORK/usr/share/doc/moodify"
 
 install -m 0755 "$BIN" "$WORK/usr/bin/moodify"
+# Bundle yt-dlp/ffmpeg when they sit next to the binary (release tarball).
+TOOL_DIR="$(dirname "$BIN")"
+if [ -f "$TOOL_DIR/yt-dlp" ]; then install -m 0755 "$TOOL_DIR/yt-dlp" "$WORK/usr/bin/yt-dlp"; fi
+if [ -f "$TOOL_DIR/ffmpeg" ]; then install -m 0755 "$TOOL_DIR/ffmpeg" "$WORK/usr/bin/ffmpeg"; fi
 install -m 0644 "$ROOT/assets/moodify-logo.png" "$WORK/usr/share/icons/hicolor/512x512/apps/moodify.png"
 install -m 0644 "$ROOT/README.md" "$WORK/usr/share/doc/moodify/README.md"
 

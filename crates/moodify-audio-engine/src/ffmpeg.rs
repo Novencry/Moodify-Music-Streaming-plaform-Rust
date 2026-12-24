@@ -24,10 +24,9 @@ pub const FFMPEG_CHANNELS: usize = 2;
 
 static FFMPEG: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-/// Locates ffmpeg: `$FFMPEG_PATH` / `$MOODIFY_FFMPEG`, then `ffmpeg`
-/// (`.exe` on Windows) on `PATH`. Moodify's bundled-tools dir is a
-/// Phase-2 addition; the combined app's installer can point
-/// `FFMPEG_PATH` at its bundled copy.
+/// Locates ffmpeg: `$FFMPEG_PATH` / `$MOODIFY_FFMPEG`, then next to
+/// the running exe (bundled copy in release packages), then `ffmpeg`
+/// (`.exe` on Windows) on `PATH`.
 pub fn find_ffmpeg() -> Option<PathBuf> {
     FFMPEG
         .get_or_init(|| {
@@ -44,6 +43,21 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
             } else {
                 "ffmpeg"
             };
+            if let Ok(exe_path) = std::env::current_exe() {
+                let Some(dir) = exe_path.parent() else {
+                    // fall through to PATH search below
+                    return std::env::var_os("PATH").and_then(|path| {
+                        std::env::split_paths(&path)
+                            .map(|d| d.join(exe))
+                            .find(|p| p.is_file())
+                    });
+                };
+                for candidate in [dir.join(exe), dir.join("tools").join(exe)] {
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
             let path = std::env::var_os("PATH")?;
             std::env::split_paths(&path)
                 .map(|d| d.join(exe))
@@ -121,13 +135,18 @@ impl FfmpegDecoder {
         let exe =
             find_ffmpeg().ok_or("ffmpeg not found (set FFMPEG_PATH or install ffmpeg)")?;
         let args = build_ffmpeg_args(input, start_ms, loudnorm_target, pitch_semitones);
-        let mut child = Command::new(exe)
-            .args(&args)
+        let mut cmd = Command::new(exe);
+        cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("spawn ffmpeg: {e}"))?;
+            .stderr(Stdio::null());
+        // GUI build: never flash a console window for the subprocess.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("spawn ffmpeg: {e}"))?;
         let stdout = child
             .stdout
             .take()

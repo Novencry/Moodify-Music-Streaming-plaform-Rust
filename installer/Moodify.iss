@@ -37,6 +37,8 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 
 [Files]
 Source: "{#SrcDir}\Moodify.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SrcDir}\yt-dlp.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SrcDir}\ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Moodify"; Filename: "{app}\Moodify.exe"; WorkingDir: "{app}"; Comment: "Moodify music player"

@@ -346,12 +346,8 @@ fn path_exists(p: &Path) -> bool {
 
 fn find_on_path(var: impl Fn(&str) -> Option<String>, exe_name: &str) -> Option<PathBuf> {
     let path_var = var("PATH")?;
-    for dir in path_var.split(';') {
-        let dir = dir.trim();
-        if dir.is_empty() {
-            continue;
-        }
-        let candidate = Path::new(dir).join(exe_name);
+    for dir in std::env::split_paths(Path::new(&path_var).as_os_str()) {
+        let candidate = dir.join(exe_name);
         if path_exists(&candidate) {
             return Some(candidate);
         }
@@ -470,7 +466,7 @@ pub fn find_yt_dlp() -> Option<PathBuf> {
     find_tool_in(
         |k| std::env::var(k).ok(),
         "YTDLP_PATH",
-        "yt-dlp.exe",
+        if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" },
         &app_dir,
         &["yt-dlp.yt-dlp_"],
     )
@@ -484,7 +480,7 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
     find_tool_in(
         |k| std::env::var(k).ok(),
         "FFMPEG_PATH",
-        "ffmpeg.exe",
+        if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" },
         &app_dir,
         &["Gyan.FFmpeg"],
     )
@@ -509,6 +505,12 @@ fn run_with_timeout(
     timeout: Duration,
 ) -> Result<(bool, Vec<u8>, Vec<u8>), YtDlpError> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // GUI build: never flash a console window for yt-dlp subprocesses.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     let mut child = cmd.spawn()?;
     let started = Instant::now();
     loop {

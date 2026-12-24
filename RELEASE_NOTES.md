@@ -1,4 +1,4 @@
-# Moodify 0.1.0
+# Moodify 0.1.1
 
 ## What’s new
 

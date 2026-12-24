@@ -2000,7 +2000,7 @@ dependencies = [
 
 [[package]]
 name = "moodify"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "block2 0.6.2",
@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "moodify-audio-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "claxon",
  "cpal",
@@ -2069,7 +2069,7 @@ dependencies = [
 
 [[package]]
 name = "moodify-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "moodify-audio-engine",
  "moodify-playback",
@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "moodify-playback"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "moodify-audio-engine",
  "moodify-bridge",
@@ -2121,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "moodify-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2129,7 +2129,7 @@ dependencies = [
 
 [[package]]
 name = "moodify-spotify"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "flate2",

@@ -32,7 +32,11 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/Moodify.exe dist/
           Copy-Item README.md dist/
-          Compress-Archive -Path dist/Moodify.exe,dist/README.md -DestinationPath "Moodify-windows-x64.zip" -Force
+          Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe -OutFile dist/yt-dlp.exe
+          Invoke-WebRequest https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-extract -Force
+          Copy-Item ffmpeg-extract/ffmpeg-*-essentials_build/bin/ffmpeg.exe dist/
+          Compress-Archive -Path dist/Moodify.exe,dist/README.md,dist/yt-dlp.exe,dist/ffmpeg.exe -DestinationPath "Moodify-windows-x64.zip" -Force
           Move-Item Moodify-windows-x64.zip dist/
       - uses: actions/upload-artifact@v4
         with:
@@ -57,6 +61,11 @@ jobs:
           mkdir -p dist/Moodify-linux-x64
           cp target/release/Moodify dist/Moodify-linux-x64/
           cp README.md dist/Moodify-linux-x64/
+          curl -fsSL -o dist/Moodify-linux-x64/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp
+          chmod +x dist/Moodify-linux-x64/yt-dlp
+          curl -fsSL -o ffmpeg.tar.xz https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz
+          tar -xJf ffmpeg.tar.xz
+          cp ffmpeg-*-amd64-static/ffmpeg dist/Moodify-linux-x64/
           tar -czf dist/Moodify-linux-x64.tar.gz -C dist Moodify-linux-x64
       - uses: actions/upload-artifact@v4
         with:
