@@ -255,7 +255,7 @@ impl Jobs {
                         Ok(p) => Page::List(p),
                         // Guest mode: Moodify's own liked tracks from
                         // the local library instead of Spotify's.
-                        Err(e) if self.guest => Page::List(
+                        Err(_) if self.guest => Page::List(
                             moodify_bridge::library_playlist_page("moodify:liked")
                                 .unwrap_or_else(|| PlaylistPage {
                                     uri: u.clone(),
@@ -285,7 +285,7 @@ impl Jobs {
                 Ok(v) => Page::Recent(v),
                 // Guest mode: Moodify's local play history instead of
                 // Spotify's recently-played.
-                Err(e) if self.guest => Page::Recent(RecentsPage {
+                Err(_) if self.guest => Page::Recent(RecentsPage {
                     items: moodify_bridge::recent_items(50),
                     ..Default::default()
                 }),

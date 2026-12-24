@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASES_API: &str =
-    "https://api.github.com/repos/Novencry/Moodify-Music-Streaming-plaform/releases/latest";
+    "https://api.github.com/repos/Novencry/Moodify-Music-Streaming-plaform-Rust/releases/latest";
 const MAX_UPDATE_BYTES: u64 = 400 * 1024 * 1024;
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -40,7 +40,10 @@ struct UpdateRelease {
 }
 
 fn parse_version(raw: &str) -> (u32, u32, u32) {
-    let raw = raw.trim().trim_start_matches(['v', 'V']);
+    let raw = raw
+        .trim()
+        .trim_start_matches("combined-")
+        .trim_start_matches(['v', 'V']);
     let core = raw.split(['-', '+']).next().unwrap_or("");
     let mut parts = core.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
     (
@@ -68,17 +71,13 @@ fn checksum_from_sums(text: &str, asset: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn asset_name(version: &str) -> String {
-    format!("Moodify-{version}-windows-x86_64.exe")
+fn asset_name(_version: &str) -> String {
+    "Moodify-windows-x64.zip".into()
 }
 
 #[cfg(target_os = "linux")]
-fn asset_name(version: &str) -> String {
-    if std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty()) {
-        format!("Moodify-{version}-x86_64.AppImage")
-    } else {
-        format!("Moodify-{version}-linux-x86_64")
-    }
+fn asset_name(_version: &str) -> String {
+    "Moodify-linux-x64.tar.gz".into()
 }
 
 #[cfg(target_os = "macos")]
@@ -116,7 +115,10 @@ fn fetch_latest() -> Result<Option<UpdateRelease>, String> {
         return Ok(None);
     }
     let tag = release.tag_name.trim().to_string();
-    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    let version = tag
+        .trim_start_matches("combined-")
+        .trim_start_matches(['v', 'V'])
+        .to_string();
     let wanted = asset_name(&version);
     let asset = release
         .assets
@@ -326,9 +328,28 @@ fn finalize_update(_r: &UpdateRelease, part: &Path) -> Result<(PathBuf, PathBuf,
             .unwrap_or("Moodify.exe"),
         unique_suffix()
     ));
-    if fs::rename(part, &stage).is_err() {
-        fs::copy(part, &stage).map_err(|e| format!("stage update: {e}"))?;
-        let _ = fs::remove_file(part);
+    // The release asset is a zip containing Moodify.exe (+ README).
+    let file = fs::File::open(part).map_err(|e| format!("open update archive: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("open update archive: {e}"))?;
+    let mut extracted = false;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("read update archive: {e}"))?;
+        if entry.name().ends_with("Moodify.exe") {
+            let mut out =
+                fs::File::create(&stage).map_err(|e| format!("stage update: {e}"))?;
+            std::io::copy(&mut entry, &mut out)
+                .map_err(|e| format!("extract update: {e}"))?;
+            extracted = true;
+            break;
+        }
+    }
+    let _ = fs::remove_file(part);
+    if !extracted {
+        let _ = fs::remove_file(&stage);
+        return Err("Update archive has no Moodify.exe".into());
     }
     Ok((stage, exe, false))
 }
@@ -363,10 +384,34 @@ fn finalize_update(_r: &UpdateRelease, part: &Path) -> Result<(PathBuf, PathBuf,
             .unwrap_or("Moodify"),
         unique_suffix()
     ));
-    if fs::rename(part, &stage).is_err() {
-        fs::copy(part, &stage).map_err(|e| format!("stage update: {e}"))?;
-        let _ = fs::remove_file(part);
-    }
+    // The release asset is a tar.gz containing the Moodify binary
+    // (in a Moodify-linux-x64/ folder) plus the README.
+    let extracted = (|| -> Result<(), String> {
+        let file = fs::File::open(part).map_err(|e| format!("open update archive: {e}"))?;
+        let gz = flate2::read::GzDecoder::new(file);
+        let mut archive = tar::Archive::new(gz);
+        let entries = archive
+            .entries()
+            .map_err(|e| format!("read update archive: {e}"))?;
+        for entry in entries {
+            let mut entry = entry.map_err(|e| format!("read update archive: {e}"))?;
+            let is_binary = entry
+                .path()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .is_some_and(|n| n == "Moodify");
+            if is_binary {
+                let mut out =
+                    fs::File::create(&stage).map_err(|e| format!("stage update: {e}"))?;
+                std::io::copy(&mut entry, &mut out)
+                    .map_err(|e| format!("extract update: {e}"))?;
+                return Ok(());
+            }
+        }
+        Err("Update archive has no Moodify binary".into())
+    })();
+    let _ = fs::remove_file(part);
+    extracted?;
     let _ = fs::set_permissions(&stage, fs::Permissions::from_mode(0o755));
     Ok((stage, target, user_desktop))
 }
@@ -671,15 +716,7 @@ impl Drop for Updater {
 }
 
 impl Updater {
-    #[allow(unreachable_code, unused_variables)]
     pub fn check(&mut self, manual: bool) {
-        // Combined build: never self-update from upstream Moodify
-        // releases — that would replace this Moodify binary with a
-        // stock Moodify.exe. The whole upstream flow below is kept
-        // intact but unreachable; re-enable by removing this guard if
-        // the combined app ever gets its own release channel.
-        self.status = "Combined build — updates disabled".into();
-        return;
         if self.check_rx.is_some() || self.transfer.is_some() {
             return;
         }
@@ -1333,8 +1370,12 @@ mod tests {
     }
 
     #[test]
-    fn asset_name_has_release_version() {
-        let n = asset_name("0.2.0");
-        assert!(n.contains("0.2.0"));
+    fn asset_names_match_release_assets() {
+        #[cfg(windows)]
+        assert_eq!(asset_name("0.2.0"), "Moodify-windows-x64.zip");
+        #[cfg(target_os = "linux")]
+        assert_eq!(asset_name("0.2.0"), "Moodify-linux-x64.tar.gz");
+        #[cfg(target_os = "macos")]
+        assert!(asset_name("0.2.0").contains("0.2.0"));
     }
 }

@@ -32,7 +32,8 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/Moodify.exe dist/
           Copy-Item README.md dist/
-          Compress-Archive -Path dist/* -DestinationPath "dist/Moodify-windows-x64.zip" -Force
+          Compress-Archive -Path dist/Moodify.exe,dist/README.md -DestinationPath "Moodify-windows-x64.zip" -Force
+          Move-Item Moodify-windows-x64.zip dist/
       - uses: actions/upload-artifact@v4
         with:
           name: Moodify-windows-x64
@@ -62,8 +63,57 @@ jobs:
           name: Moodify-linux-x64
           path: dist/Moodify-linux-x64.tar.gz
 
+  build-installer:
+    needs: build-windows
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        shell: bash
+        run: git clone --depth 1 --single-branch --branch "${{ github.ref_name }}" "https://github.com/${{ github.repository }}.git" .
+      - uses: actions/download-artifact@v4
+        with:
+          name: Moodify-windows-x64
+          path: dist-artifact
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+      - name: Build installer
+        shell: pwsh
+        run: |
+          Expand-Archive dist-artifact/Moodify-windows-x64.zip -DestinationPath dist-installer-src -Force
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DSrcDir=$PWD\dist-installer-src" "/DOutDir=$PWD\dist" installer/Moodify.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Moodify-Setup
+          path: dist/Moodify-Setup.exe
+
+  build-deb:
+    needs: build-linux
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        shell: bash
+        run: git clone --depth 1 --single-branch --branch "${{ github.ref_name }}" "https://github.com/${{ github.repository }}.git" .
+      - uses: actions/download-artifact@v4
+        with:
+          name: Moodify-linux-x64
+          path: deb-src
+      - name: Build deb package
+        run: |
+          tar -xzf deb-src/Moodify-linux-x64.tar.gz -C deb-src
+          VERSION="${GITHUB_REF_NAME#combined-v}"
+          if [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION=0.1.0; fi
+          mkdir -p dist
+          bash installer/build-deb.sh "deb-src/Moodify-linux-x64/Moodify" "$VERSION" "dist/moodify_${VERSION}_amd64.deb"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: moodify-deb
+          path: dist/*.deb
+
   release:
-    needs: [build-windows, build-linux]
+    needs: [build-windows, build-linux, build-installer, build-deb]
     if: startsWith(github.ref, 'refs/tags/combined-v')
     runs-on: ubuntu-latest
     steps:
@@ -71,6 +121,11 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum Moodify-windows-x64.zip Moodify-linux-x64.tar.gz Moodify-Setup.exe moodify_*_amd64.deb > SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*

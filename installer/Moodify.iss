@@ -1,0 +1,57 @@
+; Moodify combined — Windows installer (Inno Setup 6).
+; Built in CI by .github/workflows/combined-release.yml:
+;   iscc /DSrcDir=<extracted Moodify-windows-x64.zip> /DOutDir=<out> installer\Moodify.iss
+
+#ifndef AppVersion
+  #define AppVersion "0.1.0"
+#endif
+#ifndef SrcDir
+  #define SrcDir "dist\Moodify-windows-x64"
+#endif
+#ifndef OutDir
+  #define OutDir "dist-installer"
+#endif
+
+#define AppName "Moodify"
+
+[Setup]
+AppId={{9A3F6C2E-7B41-4E8D-9C2A-5D6E7F8A9B0C}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppPublisher=Moodify contributors
+AppPublisherURL=https://github.com/Novencry/Moodify-Music-Streaming-plaform-Rust
+DefaultDirName={localappdata}\Programs\Moodify
+DefaultGroupName=Moodify
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+OutputDir={#OutDir}
+OutputBaseFilename=Moodify-Setup
+SetupIconFile=..\assets\moodify.ico
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+UninstallDisplayName=Moodify
+
+[Tasks]
+Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
+
+[Files]
+Source: "{#SrcDir}\Moodify.exe"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\Moodify"; Filename: "{app}\Moodify.exe"; WorkingDir: "{app}"; Comment: "Moodify music player"
+Name: "{autodesktop}\Moodify"; Filename: "{app}\Moodify.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\Moodify.exe"; Description: "Launch Moodify"; Flags: nowait postinstall skipifsilent
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  // A running Moodify holds Moodify.exe open; close it first
+  // (user data in %LOCALAPPDATA%\moodify is untouched).
+  Exec('taskkill.exe', '/IM Moodify.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := '';
+end;
