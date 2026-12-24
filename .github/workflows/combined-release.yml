@@ -17,9 +17,12 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
+      # Manual shallow clone: actions/checkout kept failing on this
+      # repo (full-history fetch); plain git clone of the public repo
+      # is all we need.
+      - name: Checkout
+        shell: bash
+        run: git clone --depth 1 --single-branch --branch "${{ github.ref_name }}" "https://github.com/${{ github.repository }}.git" .
       - uses: dtolnay/rust-toolchain@stable
       - name: Build release binary
         run: cargo build --release -p moodify --locked
@@ -38,9 +41,9 @@ jobs:
   build-linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
+      - name: Checkout
+        shell: bash
+        run: git clone --depth 1 --single-branch --branch "${{ github.ref_name }}" "https://github.com/${{ github.repository }}.git" .
       - name: Install dependencies
         run: |
           sudo apt-get update
