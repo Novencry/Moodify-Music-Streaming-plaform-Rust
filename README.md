@@ -1,4 +1,4 @@
-# Moodify (combined)
+# Moodify 
 
 A native desktop music player (Rust, GPU-rendered Liquid Glass UI) that
 combines a full Spotify engine with Moodify's multi-source backend:
