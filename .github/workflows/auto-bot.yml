@@ -1,0 +1,91 @@
+name: Auto bot
+
+# Refreshes Cargo.lock on `main` and pushes the result directly, as
+# github-actions[bot]. Stack: Rust workspace at the repo root
+# (Cargo.toml/Cargo.lock committed; vendor/rust-glass is a path
+# dependency, not a workspace member, so `cargo update` never touches it).
+#
+# To change the task later, edit the "Update lockfile" step and keep the
+# three places that name its output in sync: `paths-ignore`, `git add`,
+# and the commit message below.
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      # The bot's only output. A push touching nothing else must not
+      # retrigger it. (Bot commits made with GITHUB_TOKEN would not
+      # trigger a run anyway; this plus the job `if:` below is the
+      # defence in depth if the token ever changes.)
+      - Cargo.lock
+  workflow_dispatch:
+
+# Queue runs for the same ref instead of cancelling them, so a queued
+# run still checks out the newest tip instead of being dropped.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+# Least privilege: pushing the lockfile commit is the only capability
+# needed. Add `pull-requests: write` only for the PR variant described
+# in the repository settings note that accompanies this file.
+permissions:
+  contents: write
+
+jobs:
+  update-lockfile:
+    name: Update Cargo.lock
+    # Loop guard: never run on the bot's own commit.
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref || github.ref }}
+          # Shallow is enough: the bot commit's parent is the tip it
+          # checked out, and the `git pull --rebase` below fetches any
+          # intervening commits. It also avoids the full-history fetch
+          # failures recorded in combined-release.yml for this repo.
+          fetch-depth: 1
+          # Default, stated explicitly: persist the GITHUB_TOKEN in git
+          # config so the push step below can authenticate.
+          persist-credentials: true
+
+      # Same toolchain action as combined-release.yml, for consistency.
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      # Same system libraries as combined-release.yml / the README:
+      # build scripts (alsa-sys, wayland, ...) probe for these via
+      # pkg-config during `cargo check`.
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libvulkan-dev pkg-config
+
+      # THE TASK: bump every locked dependency to the newest version the
+      # Cargo.toml requirements allow. Writes Cargo.lock and nothing else.
+      - name: Update lockfile
+        run: cargo update
+
+      # Fail closed: if a bump breaks the build, the job stops here and
+      # nothing is committed or pushed to main.
+      - name: Verify updated workspace compiles
+        run: cargo check --locked --workspace
+
+      - name: Commit and push as github-actions[bot]
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@github.com"
+          # Stage only the bot's output file, never `git add -A`.
+          git add -- Cargo.lock
+          # No diff = no commit; the pull/push below are then no-ops.
+          git diff --cached --quiet || git commit -m "chore: update Cargo.lock"
+          # Replay the bot commit onto the newest tip if main moved
+          # while this run was building. A Cargo.lock conflict here
+          # fails the job (safer than force-pushing); just re-run it.
+          git pull --rebase origin "${{ github.ref_name }}"
+          git push origin "HEAD:${{ github.ref_name }}"
