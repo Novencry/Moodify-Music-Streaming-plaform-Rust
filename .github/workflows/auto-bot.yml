@@ -41,18 +41,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      # Manual clone, as in combined-release.yml: this is a SHA-256
+      # object-format repository, which actions/checkout fails to fetch
+      # ("mismatched algorithms: client sha1; server sha256").
       - name: Check out branch
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.head_ref || github.ref }}
-          # Shallow is enough: the bot commit's parent is the tip it
-          # checked out, and the `git pull --rebase` below fetches any
-          # intervening commits. It also avoids the full-history fetch
-          # failures recorded in combined-release.yml for this repo.
-          fetch-depth: 1
-          # Default, stated explicitly: persist the GITHUB_TOKEN in git
-          # config so the push step below can authenticate.
-          persist-credentials: true
+        run: git clone --depth 1 --single-branch --branch "${{ github.ref_name }}" "https://github.com/${{ github.repository }}.git" .
 
       # Same toolchain action as combined-release.yml, for consistency.
       - name: Install Rust (stable)
@@ -64,7 +57,7 @@ jobs:
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libvulkan-dev pkg-config
+          sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libvulkan-dev libssl-dev pkg-config
 
       # THE TASK: bump every locked dependency to the newest version the
       # Cargo.toml requirements allow. Writes Cargo.lock and nothing else.
@@ -77,6 +70,8 @@ jobs:
         run: cargo check --locked --workspace
 
       - name: Commit and push as github-actions[bot]
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@github.com"
@@ -88,4 +83,5 @@ jobs:
           # while this run was building. A Cargo.lock conflict here
           # fails the job (safer than force-pushing); just re-run it.
           git pull --rebase origin "${{ github.ref_name }}"
-          git push origin "HEAD:${{ github.ref_name }}"
+          # The clone above is anonymous; only the push needs the token.
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" "HEAD:${{ github.ref_name }}"
