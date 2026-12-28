@@ -126,6 +126,7 @@ impl Desk {
                 ..Default::default()
             });
         let discord_migrated = extra.migrate_discord_default();
+        let canvas_migrated = extra.migrate_canvas_default();
         let search_history_migrated = !extra.search_history_v2;
         if search_history_migrated {
             extra.local_recent.clear();
@@ -209,11 +210,12 @@ impl Desk {
             art: Art::default(),
             movie: Default::default(),
             updater: Default::default(),
+            downloads: Default::default(),
             news: updater::News::startup(),
             v: View::default(),
         };
         d.v.connect = d.connect.snapshot();
-        if discord_migrated || new_id || search_history_migrated {
+        if discord_migrated || canvas_migrated || new_id || search_history_migrated {
             d.save();
         }
         if !cfg!(test) && !guest {
@@ -371,6 +373,7 @@ impl Desk {
         // Signing out stops playback but keeps the listening position for the
         // same account, just like closing and reopening the app.
         self.save();
+        self.downloads.cancel(None);
         self.connect.close();
         self.player.stop();
         if let Some(p) = self.presence.take() {
@@ -667,6 +670,7 @@ impl Desk {
     pub fn set_sleep_minutes(&mut self, ctx: &mut Context, minutes: u64) {
         let until = Instant::now() + Duration::from_secs(minutes * 60);
         self.v.sleep = Some(SleepTimer::Minutes { until, minutes });
+        self.player.send(PlayerCommand::StopAfterTrack(false));
         ctx.toast(
             Some(Icon::Clock),
             &format!(
@@ -682,12 +686,15 @@ impl Desk {
             ctx.toast(Some(Icon::Info), "Nothing is playing.");
             return;
         };
-        self.v.sleep = Some(SleepTimer::EndOfTrack { uri });
+        let finished = self.player.snapshot().finished_serial;
+        self.v.sleep = Some(SleepTimer::EndOfTrack { uri, finished });
+        self.player.send(PlayerCommand::StopAfterTrack(true));
         ctx.toast(Some(Icon::Clock), "Sleep timer set for the end of this track");
         ctx.request_repaint();
     }
     pub fn clear_sleep(&mut self, ctx: Option<&mut Context>) {
         self.v.sleep = None;
+        self.player.send(PlayerCommand::StopAfterTrack(false));
         if let Some(c) = ctx {
             c.toast(Some(Icon::Clock), "Sleep timer turned off");
             c.request_repaint();
@@ -983,9 +990,16 @@ impl Desk {
                     self.v.sleep = Some(SleepTimer::Minutes { until, minutes });
                 }
             }
-            SleepTimer::EndOfTrack { uri } => {
+            SleepTimer::EndOfTrack { uri, finished } => {
                 let now_uri = self.audio.now_playing.as_ref().map(|t| t.uri.clone());
-                if now_uri.as_deref() == Some(uri.as_str()) {
+                if self.remote_target().is_none() && now_uri.is_some() {
+                    // The player stops by itself where the song really ends.
+                    if self.player.snapshot().finished_serial != finished {
+                        ended = true;
+                    } else {
+                        self.v.sleep = Some(SleepTimer::EndOfTrack { uri, finished });
+                    }
+                } else if now_uri.as_deref() == Some(uri.as_str()) {
                     if self.audio.is_playing()
                         && self.audio.duration_ms > 0
                         && self.audio.position_ms + 900 >= self.audio.duration_ms
@@ -993,16 +1007,17 @@ impl Desk {
                         self.pause_active();
                         ended = true;
                     } else {
-                        self.v.sleep = Some(SleepTimer::EndOfTrack { uri });
+                        self.v.sleep = Some(SleepTimer::EndOfTrack { uri, finished });
                     }
-                } else if let Some(new_uri) = now_uri {
-                    self.v.sleep = Some(SleepTimer::EndOfTrack { uri: new_uri });
+                } else if let Some(uri) = now_uri {
+                    self.v.sleep = Some(SleepTimer::EndOfTrack { uri, finished });
                 } else {
                     ended = true;
                 }
             }
         }
         if ended {
+            self.player.send(PlayerCommand::StopAfterTrack(false));
             if let Some(c) = ctx {
                 c.toast(Some(Icon::Moon), "Sleep timer ended");
                 c.request_repaint();
@@ -1403,16 +1418,15 @@ impl Desk {
                         }
                     }
                 }
-                Event::Movie(u, token, frames) => {
+                Event::Movie(u, token, movie) => {
                     if self.movie.uri == u
                         && self.movie.token == token
                         && self.movie.task.is_some()
                     {
                         self.movie.task = None;
-                        if frames.is_empty() {
-                            self.movie.video_failed(ctx.time);
-                        } else {
-                            self.movie.video_loaded(ctx.time, frames);
+                        match movie {
+                            Some((clip, film)) => self.movie.video_loaded(ctx.time, clip, film),
+                            None => self.movie.video_failed(ctx.time),
                         }
                     }
                 }
@@ -1423,12 +1437,25 @@ impl Desk {
                     self.v.history_loading = false;
                     self.v.history_at = ctx.time;
                 }
+                Event::Download(id, status) => self.downloads.update(id, status),
+                Event::DownloadInstead(label, tracks) => {
+                    let n = tracks.len();
+                    ctx.toast(
+                        Some(Icon::Download),
+                        &format!(
+                            "{label}: getting {n} {} from YouTube instead",
+                            if n == 1 { "song" } else { "songs" }
+                        ),
+                    );
+                    self.download_instead(&label, &tracks);
+                }
                 Event::Downloaded(label, done, total) => {
                     ctx.toast(
                         Some(Icon::Download),
                         &format!("{label}: {done}/{total} tracks downloaded"),
                     );
                     self.reload(Route::Files);
+                    self.reload(Route::Downloads);
                 }
                 Event::Suggestions(q, songs, queries) => {
                     // Drop stale replies for a query the user has moved past.
@@ -1449,6 +1476,7 @@ impl Desk {
                         self.scan()
                     } else if ok {
                         self.reload(Route::Files);
+                        self.reload(Route::Downloads);
                         ctx.toast(Some(Icon::Check), "Local files updated")
                     } else {
                         ctx.toast(
@@ -1559,6 +1587,7 @@ impl Desk {
             || !self.art.idle()
             || self.v.pending_play.is_some()
             || self.v.history_loading
+            || self.downloads.pending() > 0
             || self.audio.audio_loading;
         let delay = if !ctx.input.keys.is_empty() || ctx.input.released {
             20
@@ -1611,13 +1640,14 @@ impl Desk {
         }
         self.movie.last_visible = ctx.time;
         if self.movie.available == Some(true)
-            && self.movie.frames.is_empty()
+            && !self.movie.ready()
             && self.movie.task.is_none()
             && self.movie.video_due(ctx.time)
         {
             if let Some(info) = self.movie.info.clone() {
                 let token = self.movie.next_token();
-                self.movie.task = Some(self.jobs.movie(uri.to_owned(), info, token));
+                let clip = self.movie.clip.clone();
+                self.movie.task = Some(self.jobs.movie(uri.to_owned(), info, clip, token));
             }
         }
     }
@@ -1632,6 +1662,14 @@ impl Desk {
         }
         if let Some(m) = &mut self.media {
             self.v.media_error = m.sync(&self.audio).is_err()
+        }
+        if std::mem::take(&mut self.v.cinema.minimize) {
+            w.set_minimized(true)
+        }
+        let awake = self.in_cinema();
+        if awake != self.v.cinema.awake {
+            self.v.cinema.awake = awake;
+            chrome::keep_awake(awake)
         }
         if self.v.fullscreen != w.fullscreen().is_some() {
             chrome::native_frame(w, !self.v.fullscreen);

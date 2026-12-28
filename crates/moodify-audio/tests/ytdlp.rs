@@ -340,19 +340,20 @@ fn search_json_never_crashes() {
 }
 
 #[test]
-fn ffmpeg_and_download_args_shape() {
-    let ff =
-        moodify_audio::engine::build_ffmpeg_args("in.m4a", 1500, 2.0, true, Some(-14.0), 48_000);
-    assert_eq!(ff[..4], ["-nostdin", "-hide_banner", "-loglevel", "info"]);
-    assert!(ff.contains(&"-ss".to_string()) && ff.contains(&"1.500".to_string()));
-    let af = ff
-        .windows(2)
-        .find(|w| w[0] == "-af")
-        .map(|w| w[1].clone())
-        .unwrap();
-    assert!(af.contains("asetrate=") && af.contains("extrastereo=m=1.5"));
-    assert!(af.contains("loudnorm=I=-14.0:TP=-1.5:LRA=11"));
-    assert_eq!(ff.last().map(|s| s.as_str()), Some("pipe:1"));
+fn tool_discovery_none_when_nothing_exists() {
+    let root = PathBuf::from("definitely-not-here-moodify-test");
+    let found = find_tool_in(
+        |_| None,
+        "YTDLP_PATH",
+        "yt-dlp.exe",
+        &root,
+        &["yt-dlp.yt-dlp_"],
+    );
+    assert_eq!(found, None);
+}
+
+#[test]
+fn download_args_shape() {
     let dl = download_args("abc123", "out.%(ext)s", 2, false, true);
     assert_eq!(dl[0], "-f");
     assert!(dl.contains(&"--continue".to_string()));
@@ -364,14 +365,10 @@ fn ffmpeg_and_download_args_shape() {
 }
 
 #[test]
-fn tool_discovery_none_when_nothing_exists() {
-    let root = PathBuf::from("definitely-not-here-moodify-test");
-    let found = find_tool_in(
-        |_| None,
-        "YTDLP_PATH",
-        "yt-dlp.exe",
-        &root,
-        &["yt-dlp.yt-dlp_"],
-    );
-    assert_eq!(found, None);
+fn progress_percent_parses() {
+    let parse = moodify_audio::ytdlp::parse_progress_percent;
+    assert_eq!(parse("[download]  84.4% of  302.04KiB at   16.39MiB/s ETA 00:00"), Some(84.4));
+    assert_eq!(parse("[download] 100% of  302.04KiB in 00:00:00"), Some(100.));
+    assert_eq!(parse("[download] Destination: 50% off.m4a"), None);
+    assert_eq!(parse("[youtube] Extracting URL"), None);
 }

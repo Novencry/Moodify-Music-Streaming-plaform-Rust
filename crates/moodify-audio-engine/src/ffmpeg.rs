@@ -1,16 +1,13 @@
-//! ffmpeg subprocess decoder for the grafted Moodify loudnorm/pitch
-//! features.
+//! ffmpeg subprocess decoder for loudness normalization and for live radio.
 //!
-//! Moodify's in-process Symphonia path (`StreamDecoder`) cannot do
-//! loudness normalization or pitch shifting, so when those are enabled
-//! the player engine decodes through ffmpeg instead — Moodify's exact
-//! approach (`Player_dsp.cpp` / `build_ffmpeg_args`): spawn ffmpeg,
-//! filter graph on `-af`, raw `f32le` stereo 48 kHz PCM on `pipe:1`.
-//! The PCM then flows through the *same* producer thread, resampler,
-//! 250 ms queue and `EqRuntime` callback as a Symphonia stream, so the
-//! EQ/effects/limiter behavior is identical; only the decode source
-//! differs. Seeking respawns ffmpeg with input `-ss` (cheap and
-//! accurate enough for audio) instead of packet seeking.
+//! The in-process Symphonia path (`StreamDecoder`) cannot do loudness
+//! normalization or open stream URLs, so the player engine decodes through
+//! ffmpeg for those (Moodify's approach, `Player_dsp.cpp`): spawn ffmpeg,
+//! filter graph on `-af`, raw `f32le` stereo 48 kHz PCM on `pipe:1`. The PCM
+//! then flows through the *same* producer thread, resampler, queue, pitch and
+//! `EqRuntime` callback as a Symphonia stream; only the decode source differs.
+//! Seeking respawns ffmpeg with input `-ss` (cheap and accurate enough for
+//! audio) instead of packet seeking.
 
 use crate::local::PacketDecoder;
 use std::io::Read;
@@ -66,14 +63,27 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
         .clone()
 }
 
+/// ffmpeg `-i` argument for a file. Spotify puts a page of its own in front of
+/// the Vorbis stream, and ffmpeg gives up there with "End of file", so point it
+/// at the stream itself.
+fn input_for(path: &Path) -> String {
+    let name = path.to_string_lossy();
+    let mut head = Vec::new();
+    let start = std::fs::File::open(path)
+        .and_then(|f| f.take(64 * 1024).read_to_end(&mut head))
+        .ok()
+        .and_then(|_| crate::ogg::vorbis_start(&head).ok())
+        .unwrap_or(0);
+    if start == 0 {
+        name.into_owned()
+    } else {
+        format!("subfile,,start,{start},end,0,,:{name}")
+    }
+}
+
 /// ffmpeg argv mirroring Moodify's `build_ffmpeg_args` (itself a port of
 /// `Player_dsp.cpp:105-126`), parameterised by our fixed output rate.
-pub fn build_ffmpeg_args(
-    input: &str,
-    start_ms: u64,
-    loudnorm_target: Option<f32>,
-    pitch_semitones: f32,
-) -> Vec<String> {
+pub fn build_ffmpeg_args(input: &str, start_ms: u64, loudnorm_target: Option<f32>) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-nostdin".into(),
         "-hide_banner".into(),
@@ -87,22 +97,9 @@ pub fn build_ffmpeg_args(
     args.push("-i".into());
     args.push(input.to_string());
     args.push("-vn".into());
-    let mut filters: Vec<String> = Vec::new();
-    if pitch_semitones != 0. {
-        let factor = (2f64).powf(pitch_semitones as f64 / 12.0);
-        filters.push(format!(
-            "asetrate={:.6},aresample={},atempo={:.6}",
-            FFMPEG_RATE as f64 * factor,
-            FFMPEG_RATE,
-            1.0 / factor
-        ));
-    }
     if let Some(target) = loudnorm_target {
-        filters.push(format!("loudnorm=I={target:.1}:TP=-1.5:LRA=11"));
-    }
-    if !filters.is_empty() {
         args.push("-af".into());
-        args.push(filters.join(","));
+        args.push(format!("loudnorm=I={target:.1}:TP=-1.5:LRA=11"));
     }
     args.push("-f".into());
     args.push("f32le".into());
@@ -118,10 +115,11 @@ pub struct FfmpegDecoder {
     child: Child,
     stdout: ChildStdout,
     buf: Vec<f32>,
+    /// Bytes of a frame that was split between two pipe reads.
+    partial: Vec<u8>,
     /// ffmpeg `-i` argument verbatim: a file path or a stream URL.
     input: String,
     loudnorm_target: Option<f32>,
-    pitch_semitones: f32,
     duration_ms: u64,
 }
 
@@ -130,11 +128,10 @@ impl FfmpegDecoder {
         input: &str,
         start_ms: u64,
         loudnorm_target: Option<f32>,
-        pitch_semitones: f32,
     ) -> Result<(Child, ChildStdout), String> {
         let exe =
             find_ffmpeg().ok_or("ffmpeg not found (set FFMPEG_PATH or install ffmpeg)")?;
-        let args = build_ffmpeg_args(input, start_ms, loudnorm_target, pitch_semitones);
+        let args = build_ffmpeg_args(input, start_ms, loudnorm_target);
         let mut cmd = Command::new(exe);
         cmd.args(&args)
             .stdin(Stdio::null())
@@ -158,16 +155,15 @@ impl FfmpegDecoder {
         input: String,
         duration_ms: u64,
         loudnorm_target: Option<f32>,
-        pitch_semitones: f32,
     ) -> Result<Self, String> {
-        let (child, stdout) = Self::spawn(&input, 0, loudnorm_target, pitch_semitones)?;
+        let (child, stdout) = Self::spawn(&input, 0, loudnorm_target)?;
         let mut dec = Self {
             child,
             stdout,
             buf: Vec::new(),
+            partial: Vec::new(),
             input,
             loudnorm_target,
-            pitch_semitones,
             duration_ms,
         };
         if !dec.fill() {
@@ -182,48 +178,44 @@ impl FfmpegDecoder {
         path: &Path,
         duration_ms: u64,
         loudnorm_target: Option<f32>,
-        pitch_semitones: f32,
     ) -> Result<Self, String> {
-        Self::open(
-            path.to_string_lossy().into_owned(),
-            duration_ms,
-            loudnorm_target,
-            pitch_semitones,
-        )
+        Self::open(input_for(path), duration_ms, loudnorm_target)
     }
 
     /// Opens a stream URL (e.g. a Radio Browser station). ffmpeg
-    /// follows redirects and protocols itself; loudnorm/pitch filters
-    /// apply the same as for files. Duration is the caller's (0 for
+    /// follows redirects and protocols itself; loudness applies the
+    /// same as for files. Duration is the caller's (0 for
     /// live radio — the stream simply never finishes on its own).
     pub fn url(
         url: &str,
         duration_ms: u64,
         loudnorm_target: Option<f32>,
-        pitch_semitones: f32,
     ) -> Result<Self, String> {
-        Self::open(
-            url.to_string(),
-            duration_ms,
-            loudnorm_target,
-            pitch_semitones,
-        )
+        Self::open(url.to_string(), duration_ms, loudnorm_target)
     }
 
     fn fill(&mut self) -> bool {
+        const FRAME: usize = 4 * FFMPEG_CHANNELS;
         let mut bytes = [0u8; 64 * 1024];
-        match self.stdout.read(&mut bytes) {
-            Ok(0) | Err(_) => false,
-            Ok(n) => {
-                self.buf.clear();
-                self.buf.extend(
-                    bytes[..n]
-                        .chunks_exact(4)
-                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
-                );
-                !self.buf.is_empty()
+        // A read may end anywhere; keep the rest of a split frame for the next
+        // one, or every later sample would be misaligned.
+        while self.partial.len() < FRAME {
+            match self.stdout.read(&mut bytes) {
+                Ok(0) => return false,
+                Ok(n) => self.partial.extend_from_slice(&bytes[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return false,
             }
         }
+        let whole = self.partial.len() / FRAME * FRAME;
+        self.buf.clear();
+        self.buf.extend(
+            self.partial[..whole]
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+        );
+        self.partial.drain(..whole);
+        true
     }
 
     fn kill(&mut self) {
@@ -252,11 +244,11 @@ impl PacketDecoder for FfmpegDecoder {
             &self.input.clone(),
             start_ms,
             self.loudnorm_target,
-            self.pitch_semitones,
         )?;
         self.child = child;
         self.stdout = stdout;
         self.buf.clear();
+        self.partial.clear();
         Ok(self.fill())
     }
     fn pkt_rate(&self) -> u32 {
@@ -276,11 +268,8 @@ mod tests {
 
     #[test]
     fn args_mirror_moodify_filters() {
-        let args = build_ffmpeg_args("in.m4a", 0, Some(-14.), 12.);
+        let args = build_ffmpeg_args("in.m4a", 0, Some(-14.));
         let joined = args.join(" ");
-        // Pitch: asetrate double + atempo half (duration preserved).
-        assert!(joined.contains("asetrate=96000.000000"), "{joined}");
-        assert!(joined.contains("atempo=0.500000"), "{joined}");
         assert!(joined.contains("loudnorm=I=-14.0:TP=-1.5:LRA=11"), "{joined}");
         assert!(joined.contains("-f f32le"), "{joined}");
         assert!(joined.contains("pipe:1"), "{joined}");
@@ -288,13 +277,52 @@ mod tests {
 
     #[test]
     fn args_omit_filter_plugin_when_disabled() {
-        let args = build_ffmpeg_args("in.m4a", 1500, None, 0.);
+        let args = build_ffmpeg_args("in.m4a", 1500, None);
         assert!(!args.iter().any(|a| a == "-af"), "{args:?}");
         // Seeks go before -i (fast input seek), like Moodify.
         let ss = args.iter().position(|a| a == "-ss").unwrap();
         let input = args.iter().position(|a| a == "-i").unwrap();
         assert!(ss < input);
         assert_eq!(args[ss + 1], "1.500");
+    }
+
+    /// Spotify's own first page must not stop ffmpeg, or loudness silently
+    /// does nothing for every Spotify song. Skipped without ffmpeg.
+    #[test]
+    fn opens_vorbis_behind_a_spotify_page() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            eprintln!("skipping: ffmpeg not found");
+            return;
+        };
+        let path = std::env::temp_dir().join(format!("moodify-ogg-page-{}.ogg", std::process::id()));
+        let made = Command::new(ffmpeg)
+            .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:sample_rate=44100:duration=3")
+            .args(["-ac", "2", "-c:a", "libvorbis", "-f", "ogg"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let song = std::fs::read(&path).unwrap();
+        assert_eq!(input_for(&path), path.to_string_lossy());
+        // A first page with one 139-byte packet, like the real ones.
+        let mut file = b"OggS\0\x06".to_vec();
+        file.extend([0; 20]);
+        file.extend([1, 139]);
+        file.extend([0x81; 139]);
+        file.extend(song);
+        std::fs::write(&path, file).unwrap();
+        assert!(input_for(&path).starts_with("subfile,,start,167,end,0,,:"));
+        let mut dec = FfmpegDecoder::file(&path, 3000, Some(-14.)).unwrap();
+        let mut frames = dec.pkt_samples().len() / 2;
+        while dec.pkt_advance().unwrap() {
+            frames += dec.pkt_samples().len() / 2;
+        }
+        assert!(frames.abs_diff(3 * FFMPEG_RATE as usize) < 4800, "{frames}");
+        assert!(dec.pkt_seek(2 * FFMPEG_RATE as u64).unwrap());
+        assert!(dec.pkt_samples().iter().any(|s| s.abs() > 0.01));
+        drop(dec);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -337,8 +365,8 @@ mod tests {
         wav.extend_from_slice(&data);
         std::fs::write(&path, &wav).unwrap();
 
-        let mut dec = FfmpegDecoder::file(&path, 500, Some(-14.), 2.)
-            .expect("ffmpeg decode with loudnorm+pitch");
+        let mut dec = FfmpegDecoder::file(&path, 500, Some(-14.))
+            .expect("ffmpeg decode with loudnorm");
         assert_eq!(dec.pkt_rate(), 48_000);
         assert_eq!(dec.pkt_channels(), 2);
         let mut total = dec.pkt_samples().len();

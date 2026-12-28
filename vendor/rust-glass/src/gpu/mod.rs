@@ -9,15 +9,18 @@
 //! The scene texture keeps the last frame. Each frame is compared with the
 //! last one on a grid of tiles, and only the part that changed is drawn
 //! again, grown to cover every glass element that sees it. A frame where only
-//! a small meter moves redraws the meter. Set `RUST_GLASS_FULL_REDRAW=1` to
-//! draw every frame in full.
+//! a small meter moves redraws the meter, and a frame where nothing changed
+//! sends no work to the GPU. Set `RUST_GLASS_FULL_REDRAW=1` to draw every
+//! frame in full.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::hash::hash_bytes;
 use crate::paint::{Cmd, DrawData, GShapeInst, GlassInst, ImageId, MaskInst, ShapeInst};
 use crate::text::{ATLAS_SIZE, SPRITE_ATLAS_SIZE, TextEngine};
 
@@ -36,6 +39,12 @@ const HALF_BLUR: f32 = 6.0;
 const HALF_MIN: f32 = 64.0;
 /// Shape kind of the inside of glass drawn at half resolution.
 const HALF_SHAPE: u32 = 6;
+/// Size of the buffers that carry a frame's data to the GPU.
+const UPLOAD_CHUNK: u64 = 128 * 1024;
+/// How long the backdrop of a pass is kept without use.
+const LEVEL_KEEP: Duration = Duration::from_secs(20);
+/// How often a frame is timed when nothing depends on the time.
+const TIMING_PAUSE: Duration = Duration::from_millis(250);
 
 /// Device and queue, shared by all windows.
 pub struct Gpu {
@@ -118,6 +127,7 @@ struct Globals {
     size: [f32; 2],
     tex_size: [f32; 2],
     light: [f32; 2],
+    /// No shader reads it. Always 0, so the globals rarely change.
     time: f32,
     ppp: f32,
     /// The quality step: 0 full, 1 reduced, 2 low.
@@ -221,6 +231,32 @@ struct StatInfo {
     pad: [u32; 3],
 }
 
+/// The smaller of two numbers, neither of which is NaN. One instruction,
+/// where [`f32::min`] takes several.
+#[inline]
+fn low(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+/// The larger of two numbers, neither of which is NaN.
+#[inline]
+fn high(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// The tiles between two pixel positions, of `n` tiles that are `1 << shift`
+/// pixels wide each: the first one, and the one after the last.
+#[inline]
+fn tiles(from: f32, to: f32, shift: u32, n: usize) -> (usize, usize) {
+    let end = (n << shift) as f32;
+    let (from, to) = (low(high(from, 0.0), end), low(high(to, 0.0), end));
+    // Whole pixels first, down and up. Rounding numbers in this range is
+    // slow without instructions that not every processor has.
+    let (first, last) = (from as i32, to as i32);
+    let last = last + i32::from((last as f32) < to);
+    (first as usize >> shift, (last as usize + (1 << shift) - 1) >> shift)
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Px {
     x0: f32,
@@ -235,10 +271,10 @@ impl Px {
         Self { x0: a[0], y0: a[1], x1: a[2], y1: a[3] }
     }
     fn union(&self, o: &Px) -> Px {
-        Px { x0: self.x0.min(o.x0), y0: self.y0.min(o.y0), x1: self.x1.max(o.x1), y1: self.y1.max(o.y1) }
+        Px { x0: low(self.x0, o.x0), y0: low(self.y0, o.y0), x1: high(self.x1, o.x1), y1: high(self.y1, o.y1) }
     }
     fn intersect(&self, o: &Px) -> Px {
-        Px { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) }
+        Px { x0: high(self.x0, o.x0), y0: high(self.y0, o.y0), x1: low(self.x1, o.x1), y1: low(self.y1, o.y1) }
     }
     fn grow(&self, v: f32) -> Px {
         Px { x0: self.x0 - v, y0: self.y0 - v, x1: self.x1 + v, y1: self.y1 + v }
@@ -272,12 +308,16 @@ struct Capture {
     first: u32,
 }
 
-/// Adds `c` to a list of captures, merged with the ones it touches. Glass far
-/// apart gets separate captures, so two small controls in opposite corners do
-/// not copy the whole window between them.
+/// Adds `c` to a list of captures. It is merged with the ones that share so
+/// much with it that one rectangle around both is no more work. Two small
+/// controls in opposite corners do not copy the whole window between them,
+/// and neither do a side panel and a bar at the bottom that meet in a corner.
 fn add_capture(list: &mut Vec<Capture>, c: Capture) {
-    let mut c = c;
-    while let Some(i) = list.iter().position(|o| o.rect.grow(PAD as f32).intersects(&c.rect)) {
+    // Captures cover whole blocks.
+    let mut c = Capture { rect: c.rect.align(PAD as f32), ..c };
+    while let Some(i) =
+        list.iter().position(|o| o.rect.union(&c.rect).area() <= o.rect.area() + c.rect.area())
+    {
         let o = list.swap_remove(i);
         c = Capture { rect: c.rect.union(&o.rect), first: c.first.min(o.first) };
     }
@@ -368,25 +408,16 @@ fn glass_body(data: &DrawData, g: &GlassInst) -> Px {
 fn shape_extent(s: &ShapeInst) -> Px {
     let e = s.soft * 2.5 + s.stroke + 1.0;
     Px {
-        x0: s.rect[0].min(s.rect[2]) - e,
-        y0: s.rect[1].min(s.rect[3]) - e,
-        x1: s.rect[0].max(s.rect[2]) + e,
-        y1: s.rect[1].max(s.rect[3]) + e,
+        x0: low(s.rect[0], s.rect[2]) - e,
+        y0: low(s.rect[1], s.rect[3]) - e,
+        x1: high(s.rect[0], s.rect[2]) + e,
+        y1: high(s.rect[1], s.rect[3]) + e,
     }
 }
 
-/// FNV-1a over 32 bit words.
-fn hash_bytes(h: u64, bytes: &[u8]) -> u64 {
-    let mut h = h;
-    for w in bytes.chunks(4) {
-        let mut v = [0u8; 4];
-        v[..w.len()].copy_from_slice(w);
-        h = (h ^ u32::from_le_bytes(v) as u64).wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
-
-const DAMAGE_TILE: f32 = 32.0;
+/// Tiles of 32 pixels.
+const DAMAGE_SHIFT: u32 = 5;
+const DAMAGE_TILE: f32 = (1 << DAMAGE_SHIFT) as f32;
 
 /// Finds the part of the window that changed since the last frame, and the
 /// glass that has to read its backdrop again.
@@ -408,6 +439,8 @@ struct Damage {
     /// The scene texture holds the whole last frame, and the backdrops of
     /// the passes hold what their glass read.
     valid: bool,
+    /// Counts the pictures shown under one image ID, for video.
+    versions: HashMap<u32, u64>,
     /// Per glass in plan order: its look, its input and its pass.
     inputs: Vec<(u64, u64, u32)>,
     prev_inputs: Vec<(u64, u64, u32)>,
@@ -425,12 +458,14 @@ struct Found {
 
 impl Damage {
     /// Tiles under `r`: first and last column and row, the last ones excluded.
+    #[inline]
     fn span(&self, r: &Px) -> (usize, usize, usize, usize) {
-        let f = |v: f32, n: usize| ((v / DAMAGE_TILE).max(0.0) as usize).min(n);
-        let c = |v: f32, n: usize| ((v / DAMAGE_TILE).ceil().max(0.0) as usize).min(n);
-        (f(r.x0, self.w), f(r.y0, self.h), c(r.x1, self.w), c(r.y1, self.h))
+        let (x0, x1) = tiles(r.x0, r.x1, DAMAGE_SHIFT, self.w);
+        let (y0, y1) = tiles(r.y0, r.y1, DAMAGE_SHIFT, self.h);
+        (x0, y0, x1, y1)
     }
 
+    #[inline]
     fn mark(&mut self, r: &Px, item: u64) {
         let (x0, y0, x1, y1) = self.span(r);
         for y in y0..y1 {
@@ -461,7 +496,6 @@ impl Damage {
             self.valid = false;
         }
         let mut gh = hash_bytes(0, bytemuck::cast_slice(&data.clear));
-        gh = hash_bytes(gh, bytemuck::cast_slice(&data.light));
         gh = hash_bytes(gh, bytemuck::bytes_of(&data.ppp));
         if gh != self.globals {
             self.globals = gh;
@@ -499,7 +533,9 @@ impl Damage {
                     || moved.iter().any(|m| m.intersects(&u.reads));
                 dirty.push(again);
                 self.inputs.push(key);
-                looks.push(look);
+                // Light that moves changes how glass looks, and not what it
+                // reads: it is drawn again with the backdrop it has.
+                looks.push(hash_bytes(look, bytemuck::cast_slice(&data.light)));
             }
             let first = dirty.len() - pass.glass.len();
             for (k, u) in pass.glass.iter().enumerate() {
@@ -510,14 +546,14 @@ impl Damage {
             let mut k = 0;
             for item in &pass.items {
                 match *item {
-                    Item::Shapes { start, end, image } => {
+                    Item::Shapes { start, end, image, .. } => {
+                        let version = self.versions.get(&image.0).copied().unwrap_or(0);
+                        let image = image.0 as u64 ^ version.rotate_left(32);
                         for s in &plan.shapes[start as usize..end as usize] {
                             let r = shape_extent(s).intersect(&Px::new(s.clip)).intersect(&screen);
                             if !r.empty() {
-                                let item = hash_bytes(
-                                    mask(&self.masks, s.mask) ^ image.0 as u64,
-                                    bytemuck::bytes_of(s),
-                                );
+                                let item =
+                                    hash_bytes(mask(&self.masks, s.mask) ^ image, bytemuck::bytes_of(s));
                                 self.mark(&r, item);
                             }
                         }
@@ -567,7 +603,8 @@ impl Damage {
 
 #[derive(Clone, Copy, Debug)]
 enum Item {
-    Shapes { start: u32, end: u32, image: ImageId },
+    /// Shapes with the same image, and where they draw together.
+    Shapes { start: u32, end: u32, image: ImageId, drawn: Px },
     Glass(u32),
 }
 
@@ -593,18 +630,33 @@ struct Pass {
     glass: Vec<GlassUse>,
 }
 
+impl Pass {
+    /// Something of the pass draws inside `area`.
+    fn draws_in(&self, area: &Px) -> bool {
+        self.glass.iter().any(|u| u.drawn.intersects(area))
+            || self.items.iter().any(|i| matches!(i, Item::Shapes { drawn, .. } if drawn.intersects(area)))
+    }
+}
+
+/// The pass of a shape that nobody can see.
+const HIDDEN: u8 = u8::MAX;
+
 #[derive(Default)]
 struct Plan {
     passes: Vec<Pass>,
     /// Shapes reordered by pass.
     shapes: Vec<ShapeInst>,
-    /// The shapes of each pass while planning.
-    pass_shapes: Vec<Vec<ShapeInst>>,
+    /// The pass of every shape while planning, [`HIDDEN`] if it has none.
+    levels: Vec<u8>,
+    /// How many shapes each pass has, and later where its next one goes.
+    counts: Vec<u32>,
     /// Emptied passes of earlier frames, kept so planning allocates nothing.
     spare: Vec<Pass>,
 }
 
-const TILE: f32 = 8.0;
+/// Tiles of 8 pixels.
+const SHIFT: u32 = 3;
+const TILE: f32 = (1 << SHIFT) as f32;
 
 /// Highest pass that has drawn into each tile (plus one), and the pass whose
 /// shadow covers it.
@@ -622,10 +674,11 @@ impl Grid {
         self.cells.clear();
         self.cells.resize(self.w * self.h, [0; 2]);
     }
+    #[inline]
     fn span(&self, r: &Px) -> (usize, usize, usize, usize) {
-        let f = |v: f32, n: usize| ((v / TILE).max(0.0) as usize).min(n);
-        let c = |v: f32, n: usize| ((v / TILE).ceil().max(0.0) as usize).min(n);
-        (f(r.x0, self.w), f(r.y0, self.h), c(r.x1, self.w), c(r.y1, self.h))
+        let (x0, x1) = tiles(r.x0, r.x1, SHIFT, self.w);
+        let (y0, y1) = tiles(r.y0, r.y1, SHIFT, self.h);
+        (x0, y0, x1, y1)
     }
     fn query(&self, r: &Px) -> (u8, u8) {
         let (x0, y0, x1, y1) = self.span(r);
@@ -636,6 +689,29 @@ impl Grid {
             }
         }
         m
+    }
+    /// The pass of a shape at `r`: the earliest one that draws it after all it
+    /// overlaps. Marks its tiles for that pass.
+    #[inline]
+    fn place(&mut self, r: &Px) -> u8 {
+        let (x0, y0, x1, y1) = self.span(r);
+        let (mut drawn, mut shade) = (0, 0);
+        for y in y0..y1 {
+            for c in &self.cells[y * self.w + x0..y * self.w + x1] {
+                (drawn, shade) = (drawn.max(c[0]), shade.max(c[1]));
+            }
+        }
+        let level = drawn.saturating_sub(1).max(shade);
+        // A tile that only the first pass drew into holds nothing back.
+        if level > 0 {
+            for y in y0..y1 {
+                for c in &mut self.cells[y * self.w + x0..y * self.w + x1] {
+                    // No tile here had a higher one.
+                    c[0] = level + 1;
+                }
+            }
+        }
+        level
     }
     fn mark(&mut self, r: &Px, v: u8) {
         self.each(r, |c| c[0] = c[0].max(v));
@@ -734,36 +810,67 @@ struct Level {
     mip_groups: Vec<wgpu::BindGroup>,
     glass_group: wgpu::BindGroup,
     stats_group: wgpu::BindGroup,
+    used: Instant,
 }
 
+/// A buffer written every frame. It remembers what it holds, so that only the
+/// part that differs is sent.
 struct Growable {
     buffer: wgpu::Buffer,
     label: &'static str,
+    usage: wgpu::BufferUsages,
+    held: Vec<u8>,
+}
+
+/// The bytes of `new` to send to a buffer that holds `held`, in whole blocks.
+fn changed(held: &[u8], new: &[u8]) -> std::ops::Range<usize> {
+    const BLOCK: usize = 256;
+    let differs = |i: usize| {
+        let at = i * BLOCK..new.len().min((i + 1) * BLOCK);
+        held.get(at.clone()) != Some(&new[at])
+    };
+    let blocks = new.len().div_ceil(BLOCK);
+    let Some(first) = (0..blocks).find(|i| differs(*i)) else { return 0..0 };
+    let last = (first..blocks).rfind(|i| differs(*i)).unwrap_or(first);
+    first * BLOCK..new.len().min((last + 1) * BLOCK)
 }
 
 impl Growable {
-    fn new(device: &wgpu::Device, label: &'static str, size: u64) -> Self {
-        Self { buffer: Self::make(device, label, size), label }
+    fn new(device: &wgpu::Device, label: &'static str, size: usize, usage: wgpu::BufferUsages) -> Self {
+        let usage = usage | wgpu::BufferUsages::COPY_DST;
+        Self { buffer: Self::make(device, label, size as u64, usage), label, usage, held: Vec::new() }
     }
-    fn make(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    fn make(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage,
             mapped_at_creation: false,
         })
     }
     /// Returns true when the buffer was reallocated.
-    fn write<T: Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[T]) -> bool {
-        if data.is_empty() {
-            return false;
-        }
+    fn write<T: Pod>(
+        &mut self,
+        device: &wgpu::Device,
+        belt: &mut wgpu::util::StagingBelt,
+        enc: &mut wgpu::CommandEncoder,
+        data: &[T],
+    ) -> bool {
         let bytes: &[u8] = bytemuck::cast_slice(data);
         let grown = bytes.len() as u64 > self.buffer.size();
         if grown {
-            self.buffer = Self::make(device, self.label, (bytes.len() as u64).next_power_of_two());
+            self.buffer = Self::make(device, self.label, (bytes.len() as u64).next_power_of_two(), self.usage);
+            self.held.clear();
         }
-        queue.write_buffer(&self.buffer, 0, bytes);
+        let part = changed(&self.held, bytes);
+        if let Some(size) = wgpu::BufferSize::new(part.len() as u64) {
+            let at = part.start as u64;
+            belt.write_buffer(enc, &self.buffer, at, size).copy_from_slice(&bytes[part]);
+            // The buffer still holds what lies past the end of shorter data.
+            let known = self.held.len().min(bytes.len());
+            self.held[..known].copy_from_slice(&bytes[..known]);
+            self.held.extend_from_slice(&bytes[known..]);
+        }
         grown
     }
 }
@@ -784,7 +891,9 @@ pub struct Renderer {
     image_layout: wgpu::BindGroupLayout,
     stats_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    globals: wgpu::Buffer,
+    /// Carries what changed in the lists below to the GPU.
+    belt: wgpu::util::StagingBelt,
+    globals: Growable,
     shapes: Growable,
     glasses: Growable,
     gshapes: Growable,
@@ -799,13 +908,22 @@ pub struct Renderer {
     images: HashMap<u32, (wgpu::Texture, wgpu::BindGroup)>,
     next_image: u32,
     targets: Option<Targets>,
-    probes: wgpu::Buffer,
+    probes: Growable,
     stats: wgpu::Buffer,
-    infos: wgpu::Buffer,
+    infos: Growable,
     readbacks: Vec<Readback>,
     timing: Option<Timing>,
+    /// Times every frame, not just one now and then.
+    time_all: bool,
+    timed_at: Option<Instant>,
     grid: Grid,
     damage: Damage,
+    /// The part of the planned frame to draw, empty when nothing changed.
+    area: Px,
+    /// Textures were written since the last submission.
+    wrote: bool,
+    /// The GPU may still be working on a submission.
+    busy: bool,
     full_redraw: bool,
     /// Draws the inside of large blurred glass at half resolution.
     half: bool,
@@ -1022,14 +1140,16 @@ impl Renderer {
             })
         };
         use wgpu::BufferUsages as U;
-        let globals = buffer("globals", std::mem::size_of::<Globals>() as u64, U::UNIFORM | U::COPY_DST);
-        let shapes = Growable::new(&device, "shapes", 2048 * std::mem::size_of::<ShapeInst>() as u64);
-        let glasses = Growable::new(&device, "glasses", 128 * std::mem::size_of::<GlassInst>() as u64);
-        let gshapes = Growable::new(&device, "gshapes", 256 * std::mem::size_of::<GShapeInst>() as u64);
-        let masks = Growable::new(&device, "masks", 64 * std::mem::size_of::<MaskInst>() as u64);
-        let probes = buffer("probes", MAX_PROBES * 16, U::STORAGE | U::COPY_DST);
+        let list = |label, size, usage| Growable::new(&device, label, size, usage);
+        let globals = list("globals", std::mem::size_of::<Globals>(), U::UNIFORM);
+        let shapes = list("shapes", 2048 * std::mem::size_of::<ShapeInst>(), U::STORAGE);
+        let glasses = list("glasses", 128 * std::mem::size_of::<GlassInst>(), U::STORAGE);
+        let gshapes = list("gshapes", 256 * std::mem::size_of::<GShapeInst>(), U::STORAGE);
+        let masks = list("masks", 64 * std::mem::size_of::<MaskInst>(), U::STORAGE);
+        // A frame keeps to the limits of these two, so they never grow.
+        let probes = list("probes", MAX_PROBES as usize * 16, U::STORAGE);
+        let infos = list("infos", (MAX_PASSES * INFO_STRIDE) as usize, U::UNIFORM);
         let stats = buffer("stats", MAX_PROBES * 8, U::STORAGE | U::COPY_SRC);
-        let infos = buffer("infos", MAX_PASSES * INFO_STRIDE, U::UNIFORM | U::COPY_DST);
 
         let tex2d = |label: &str, size: u32, format| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -1075,6 +1195,7 @@ impl Renderer {
         });
 
         let mut r = Self {
+            belt: wgpu::util::StagingBelt::new(device.clone(), UPLOAD_CHUNK),
             device,
             queue,
             shape_pipe,
@@ -1110,8 +1231,13 @@ impl Renderer {
             infos,
             readbacks,
             timing,
+            time_all: true,
+            timed_at: None,
             grid: Grid::default(),
             damage: Damage::default(),
+            area: Px::NONE,
+            wrote: false,
+            busy: false,
             full_redraw: std::env::var_os("RUST_GLASS_FULL_REDRAW").is_some_and(|v| v != "0"),
             half: !std::env::var_os("RUST_GLASS_NO_HALF").is_some_and(|v| v != "0"),
             glass_scratch: Vec::new(),
@@ -1152,13 +1278,13 @@ impl Renderer {
     fn group4(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        globals: &wgpu::Buffer,
+        globals: &Growable,
         masks: &Growable,
         sampler: &wgpu::Sampler,
         rest: &[&Growable],
     ) -> wgpu::BindGroup {
         let mut entries = vec![
-            wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 0, resource: globals.buffer.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: masks.buffer.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
         ];
@@ -1200,8 +1326,9 @@ impl Renderer {
             self.images.insert(id, (t, group));
         }
         self.write_texture(&self.images[&id].0, 0, 0, 0, w, h, 1, &data);
-        // Pixel content changed under the same ID, including behind the glass.
-        self.damage.valid = false;
+        self.wrote = true;
+        // The picture changed under the same ID, also behind glass.
+        *self.damage.versions.entry(id).or_default() += 1;
     }
 
     /// Upload an RGBA8 image (not premultiplied).
@@ -1239,12 +1366,14 @@ impl Renderer {
         let id = self.next_image;
         self.next_image += 1;
         self.images.insert(id, (t, group));
+        self.wrote = true;
         ImageId(id)
     }
 
     pub fn remove_image(&mut self, id: ImageId) {
         if id.0 != 0 {
             self.images.remove(&id.0);
+            self.damage.versions.remove(&id.0);
         }
     }
 
@@ -1294,6 +1423,7 @@ impl Renderer {
                 }
             }
             self.write_texture(t, 0, u.x, u.y, u.w, u.h, bpp, &data);
+            self.wrote = true;
         }
     }
 
@@ -1390,9 +1520,10 @@ impl Renderer {
 
     /// Makes the backdrop of pass `pass`. Each pass with glass keeps its own,
     /// so glass that reads nothing new keeps what it captured before.
-    fn ensure_level(&mut self, pass: usize) {
-        let t = self.targets.as_ref().expect("targets exist");
-        if t.levels.get(pass).is_some_and(Option::is_some) {
+    fn ensure_level(&mut self, pass: usize, now: Instant) {
+        let t = self.targets.as_mut().expect("targets exist");
+        if let Some(Some(level)) = t.levels.get_mut(pass) {
+            level.used = now;
             return;
         }
         let d = &self.device;
@@ -1431,21 +1562,21 @@ impl Renderer {
             label: Some("stats"),
             layout: &self.stats_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.probes.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 0, resource: self.probes.buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: self.stats.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&full) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.infos,
+                        buffer: &self.infos.buffer,
                         offset: 0,
                         size: std::num::NonZeroU64::new(std::mem::size_of::<StatInfo>() as u64),
                     }),
                 },
             ],
         });
-        let level = Level { backdrop, mip_views, mip_groups, glass_group, stats_group };
+        let level = Level { backdrop, mip_views, mip_groups, glass_group, stats_group, used: now };
         let t = self.targets.as_mut().expect("targets exist");
         while t.levels.len() <= pass {
             t.levels.push(None);
@@ -1453,6 +1584,15 @@ impl Renderer {
         t.levels[pass] = Some(level);
         // The new backdrop holds nothing: its glass must capture.
         self.damage.valid = false;
+    }
+
+    /// Frees the backdrops of passes that no frame has needed for a while,
+    /// such as those of a menu. Each is as large as the window.
+    fn drop_levels(&mut self, now: Instant) {
+        let Some(t) = &mut self.targets else { return };
+        for level in &mut t.levels {
+            level.take_if(|l| now.duration_since(l.used) > LEVEL_KEEP);
+        }
     }
 
     /// Split the command list into passes, see the module docs.
@@ -1464,59 +1604,58 @@ impl Renderer {
     #[cfg(test)]
     fn plan(data: &DrawData, screen: Px, grid: &mut Grid) -> Plan {
         let mut plan = Plan::default();
-        Self::plan_into(data, screen, grid, &mut plan);
+        Self::plan_into(data, &data.glasses, screen, grid, &mut plan);
         plan
     }
 
-    /// Plans into `plan`, reusing what it holds from the last frame.
-    fn plan_into(data: &DrawData, screen: Px, grid: &mut Grid, plan: &mut Plan) {
+    /// Plans into `plan`, reusing what it holds from the last frame. `glasses`
+    /// is the glass of `data` as it will be drawn.
+    fn plan_into(data: &DrawData, glasses: &[GlassInst], screen: Px, grid: &mut Grid, plan: &mut Plan) {
         grid.reset(screen);
-        let Plan { passes, shapes, pass_shapes, spare } = plan;
+        let Plan { passes, shapes, levels, counts, spare } = plan;
         for mut p in passes.drain(..) {
             p.items.clear();
             p.glass.clear();
             spare.push(p);
         }
-        shapes.clear();
-        for s in pass_shapes.iter_mut() {
-            s.clear();
-        }
-        let grow = |n: usize,
-                    passes: &mut Vec<Pass>,
-                    spare: &mut Vec<Pass>,
-                    pass_shapes: &mut Vec<Vec<ShapeInst>>| {
+        levels.clear();
+        counts.clear();
+        counts.resize(MAX_PASSES as usize + 1, 0);
+        let grow = |n: usize, passes: &mut Vec<Pass>, spare: &mut Vec<Pass>| {
             while passes.len() <= n {
                 passes.push(spare.pop().unwrap_or_default());
             }
-            while pass_shapes.len() <= n {
-                pass_shapes.push(Vec::new());
-            }
         };
-        grow(0, passes, spare, pass_shapes);
+        grow(0, passes, spare);
+        // Below the first glass everything belongs in the first pass.
+        let mut below = true;
         for cmd in &data.cmds {
             match *cmd {
                 Cmd::Shapes { start, end, image } => {
                     for s in &data.shapes[start as usize..end as usize] {
                         let r = shape_extent(s).intersect(&Px::new(s.clip)).intersect(&screen);
                         if r.empty() {
+                            levels.push(HIDDEN);
                             continue;
                         }
-                        let (drawn, shade) = grid.query(&r);
-                        let level = drawn.saturating_sub(1).max(shade);
-                        grid.mark(&r, level + 1);
-                        grow(level as usize, passes, spare, pass_shapes);
-                        let list = &mut pass_shapes[level as usize];
-                        let at = list.len() as u32;
-                        list.push(*s);
+                        let level = if below { 0 } else { grid.place(&r) };
+                        levels.push(level);
+                        let count = &mut counts[level as usize];
+                        let at = *count;
+                        *count += 1;
+                        grow(level as usize, passes, spare);
                         let pass = &mut passes[level as usize];
                         match pass.items.last_mut() {
-                            Some(Item::Shapes { end, image: im, .. }) if *im == image => *end = at + 1,
-                            _ => pass.items.push(Item::Shapes { start: at, end: at + 1, image }),
+                            Some(Item::Shapes { end, image: im, drawn, .. }) if *im == image => {
+                                *end = at + 1;
+                                *drawn = drawn.union(&r);
+                            }
+                            _ => pass.items.push(Item::Shapes { start: at, end: at + 1, image, drawn: r }),
                         }
                     }
                 }
                 Cmd::Glass { index, probe } => {
-                    let g = &data.glasses[index as usize];
+                    let g = &glasses[index as usize];
                     let body = glass_body(data, g);
                     let clip = Px::new(g.clip).intersect(&screen);
                     let b = body.grow(1.0).intersect(&clip);
@@ -1524,6 +1663,7 @@ impl Renderer {
                     if b.empty() || drawn.empty() {
                         continue;
                     }
+                    below = false;
                     let (drawn_level, shade) = grid.query(&b);
                     let level = drawn_level.max(shade).max(1).min(MAX_PASSES as u8 - 1);
                     // Later shapes stay on top of the visible part of the shadow.
@@ -1531,7 +1671,7 @@ impl Renderer {
                     sh.y1 += g.shadow_y;
                     grid.shade(&sh.intersect(&clip), level);
                     grid.mark(&b, level + 1);
-                    grow(level as usize, passes, spare, pass_shapes);
+                    grow(level as usize, passes, spare);
                     let pass = &mut passes[level as usize];
                     pass.items.push(Item::Glass(index));
                     let (lod, reach) = glass_reach(g, &b, probe != u32::MAX, data.ppp);
@@ -1541,21 +1681,38 @@ impl Renderer {
                 }
             }
         }
-        for (pass, list) in passes.iter_mut().zip(pass_shapes.iter()) {
-            let base = shapes.len() as u32;
-            shapes.extend_from_slice(list);
+        // Where the shapes of each pass begin, then each shape to its place.
+        let mut total = 0;
+        for (pass, count) in passes.iter_mut().zip(counts.iter_mut()) {
             for i in &mut pass.items {
                 if let Item::Shapes { start, end, .. } = i {
-                    *start += base;
-                    *end += base;
+                    *start += total;
+                    *end += total;
                 }
+            }
+            total += std::mem::replace(count, total);
+        }
+        shapes.resize(total as usize, ShapeInst::zeroed());
+        let all = data.cmds.iter().filter_map(|c| match *c {
+            Cmd::Shapes { start, end, .. } => Some(&data.shapes[start as usize..end as usize]),
+            Cmd::Glass { .. } => None,
+        });
+        for (s, level) in all.flatten().zip(levels.iter()) {
+            if *level != HIDDEN {
+                let at = &mut counts[*level as usize];
+                shapes[*at as usize] = *s;
+                *at += 1;
             }
         }
     }
 
     /// Collect finished backdrop measurements: (key, mean, deviation).
     pub fn poll_stats(&mut self) -> &[(u64, f32, f32)] {
-        let _ = self.device.poll(wgpu::PollType::Poll);
+        // This also returns the memory of finished frames.
+        if self.busy {
+            let state = self.device.poll(wgpu::PollType::Poll);
+            self.busy = !state.is_ok_and(|s| s.is_queue_empty());
+        }
         let mut out = std::mem::take(&mut self.stats_out);
         out.clear();
         for r in &mut self.readbacks {
@@ -1600,7 +1757,18 @@ impl Renderer {
         self.full_redraw = on;
     }
 
-    /// Measurements are still in flight.
+    /// Measures the GPU time of every frame when `on`, the default. Off, it
+    /// measures one now and then, or all while the quality follows the time.
+    pub fn set_timing(&mut self, on: bool) {
+        self.time_all = on;
+    }
+
+    /// Draws the next frame in full: the last one was planned but not drawn,
+    /// or what was drawn is lost.
+    pub fn invalidate(&mut self) {
+        self.damage.valid = false;
+    }
+
     /// Draws the inside of large blurred glass at half resolution when `on`,
     /// the default.
     pub fn set_half_resolution(&mut self, on: bool) {
@@ -1626,33 +1794,80 @@ impl Renderer {
         if self.quality == Quality::Auto { self.auto.step } else { self.quality.step() }
     }
 
+    /// Measurements are still in flight.
     pub fn stats_pending(&self) -> bool {
         self.readbacks.iter().any(|r| r.state.load(Ordering::Acquire) != 0)
     }
 
-    pub fn render(&mut self, data: &DrawData, target: &wgpu::TextureView, w: u32, h: u32) {
+    /// Plans a frame of `w` by `h` pixels and compares it with the last one.
+    /// Returns `false` when nothing changed: a target that shows the last
+    /// frame shows this one too, and [`Self::draw`] can be left out.
+    pub fn prepare(&mut self, data: &DrawData, w: u32, h: u32) -> bool {
         self.set_quality(data.quality);
         self.ensure_targets(w, h);
-        let (dev, q) = (self.device.clone(), self.queue.clone());
         let tex = self.targets.as_ref().unwrap().tex;
         let screen = Px { x0: 0.0, y0: 0.0, x1: tex.0 as f32, y1: tex.1 as f32 };
-        let mut grid = std::mem::take(&mut self.grid);
-        let mut plan = std::mem::take(&mut self.plan);
-        Self::plan_into(data, screen, &mut grid, &mut plan);
-        self.grid = grid;
-        // Backdrops for the passes with glass. A new one makes the frame full.
-        for (pi, pass) in plan.passes.iter().enumerate() {
-            if !pass.glass.is_empty() {
-                self.ensure_level(pi);
+        let mut glasses = std::mem::take(&mut self.glass_scratch);
+        glasses.clear();
+        glasses.extend_from_slice(&data.glasses);
+        // Below full quality glass casts no shadow, so each element covers
+        // only its body. On integrated GPUs glass costs by the pixels it
+        // covers more than by its math.
+        if self.quality_step() >= 1 {
+            for g in glasses.iter_mut() {
+                if g.shadow > 0.0 {
+                    let body = glass_body(data, g).grow(2.0 + g.fuse * 0.3);
+                    let b = Px::new(g.bounds).intersect(&body);
+                    g.bounds = [b.x0, b.y0, b.x1, b.y1];
+                    g.shadow = 0.0;
+                }
             }
         }
+        let mut grid = std::mem::take(&mut self.grid);
+        let mut plan = std::mem::take(&mut self.plan);
+        Self::plan_into(data, &glasses, screen, &mut grid, &mut plan);
+        self.grid = grid;
+        self.glass_scratch = glasses;
+        // Backdrops for the passes with glass. A new one makes the frame full.
+        let now = Instant::now();
+        for (pi, pass) in plan.passes.iter().enumerate() {
+            if !pass.glass.is_empty() {
+                self.ensure_level(pi, now);
+            }
+        }
+        self.drop_levels(now);
         if self.full_redraw {
             self.damage.valid = false;
         }
-        let area = match self.damage.find(data, &plan, screen) {
-            Some(f) => f.area,
-            None => Px { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 },
+        self.area = self.damage.find(data, &plan, screen).map_or(Px::NONE, |f| f.area);
+        self.plan = plan;
+        if !self.area.empty() {
+            return true;
+        }
+        self.frame_stats = FrameStats {
+            glasses: data.glasses.len() as u32,
+            gpu_ms: self.frame_stats.gpu_ms,
+            gpu_ms_last: self.frame_stats.gpu_ms_last,
+            quality: Quality::from_step(self.quality_step()),
+            ..Default::default()
         };
+        // Pictures that arrived for later do not wait for the next change.
+        if std::mem::take(&mut self.wrote) {
+            self.queue.submit([]);
+            self.busy = true;
+        }
+        false
+    }
+
+    /// Draws the frame planned by [`Self::prepare`] from the same `data`.
+    pub fn draw(&mut self, data: &DrawData, target: &wgpu::TextureView) {
+        let (dev, q) = (self.device.clone(), self.queue.clone());
+        let t = self.targets.as_ref().unwrap();
+        let ((w, h), tex) = (t.size, t.tex);
+        let step = self.quality_step();
+        let screen = Px { x0: 0.0, y0: 0.0, x1: tex.0 as f32, y1: tex.1 as f32 };
+        let area = self.area;
+        let mut plan = std::mem::take(&mut self.plan);
         let dirty = std::mem::take(&mut self.damage.dirty);
         let mut sc = std::mem::take(&mut self.scratch);
         let nothing = area.empty();
@@ -1682,24 +1897,9 @@ impl Renderer {
 
         // The insides drawn at half resolution, each composited by a shape.
         let mut glasses = std::mem::take(&mut self.glass_scratch);
-        glasses.clear();
-        glasses.extend_from_slice(&data.glasses);
         let mut half_shapes = std::mem::take(&mut self.half_shapes);
         half_shapes.clear();
         half_shapes.resize(glasses.len(), u32::MAX);
-        // Below full quality glass casts no shadow, so each element covers
-        // only its body. On integrated GPUs glass costs by the pixels it
-        // covers more than by its math.
-        if self.quality_step() >= 1 {
-            for g in glasses.iter_mut() {
-                if g.shadow > 0.0 {
-                    let body = glass_body(data, g).grow(2.0 + g.fuse * 0.3);
-                    let b = Px::new(g.bounds).intersect(&body);
-                    g.bounds = [b.x0, b.y0, b.x1, b.y1];
-                    g.shadow = 0.0;
-                }
-            }
-        }
         for p in &plan.passes {
             for u in &p.glass {
                 let g = &mut glasses[u.index as usize];
@@ -1756,73 +1956,82 @@ impl Renderer {
             probe_ranges.push(first..probe_list.len() as u32);
         }
 
-        let masks_new = self.masks.write(&dev, &q, &data.masks);
-        if self.shapes.write(&dev, &q, &plan.shapes) | masks_new {
-            self.shape_group = Self::group4(
-                &dev,
-                &self.shape_layout,
-                &self.globals,
-                &self.masks,
-                &self.sampler,
-                &[&self.shapes],
-            );
-        }
-        if self.glasses.write(&dev, &q, &glasses) | self.gshapes.write(&dev, &q, &data.gshapes) | masks_new {
-            self.glass_group = Self::group4(
-                &dev,
-                &self.glass_layout,
-                &self.globals,
-                &self.masks,
-                &self.sampler,
-                &[&self.glasses, &self.gshapes],
-            );
-        }
-        let t = self.targets.as_ref().unwrap();
+        let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let size = [w as f32, h as f32];
-        let tex_size = [t.tex.0 as f32, t.tex.1 as f32];
-        q.write_buffer(
-            &self.globals,
-            0,
-            bytemuck::bytes_of(&Globals {
+        let tex_size = [tex.0 as f32, tex.1 as f32];
+        let n_probes = probe_list.len();
+        let passes = if nothing { &[][..] } else { &plan.passes[..] };
+        if !nothing {
+            let (belt, enc) = (&mut self.belt, &mut enc);
+            let masks_new = self.masks.write(&dev, belt, enc, &data.masks);
+            if self.shapes.write(&dev, belt, enc, &plan.shapes) | masks_new {
+                self.shape_group = Self::group4(
+                    &dev,
+                    &self.shape_layout,
+                    &self.globals,
+                    &self.masks,
+                    &self.sampler,
+                    &[&self.shapes],
+                );
+            }
+            if self.glasses.write(&dev, belt, enc, &glasses)
+                | self.gshapes.write(&dev, belt, enc, &data.gshapes)
+                | masks_new
+            {
+                self.glass_group = Self::group4(
+                    &dev,
+                    &self.glass_layout,
+                    &self.globals,
+                    &self.masks,
+                    &self.sampler,
+                    &[&self.glasses, &self.gshapes],
+                );
+            }
+            let globals = Globals {
                 size,
                 tex_size,
                 light: data.light,
-                time: data.time,
+                time: 0.0,
                 ppp: data.ppp,
-                quality: self.quality_step() as f32,
+                quality: step as f32,
                 pad: [0.0; 3],
-            }),
-        );
-        let n_probes = probe_list.len();
-        if n_probes > 0 {
-            rects.clear();
-            rects.extend(probe_list.iter().map(|p| data.probes[*p as usize].1));
-            q.write_buffer(&self.probes, 0, bytemuck::cast_slice(rects));
+            };
+            self.globals.write(&dev, belt, enc, &[globals]);
+            if n_probes > 0 {
+                rects.clear();
+                rects.extend(probe_list.iter().map(|p| data.probes[*p as usize].1));
+                self.probes.write(&dev, belt, enc, rects);
+                infos.clear();
+                infos.resize(passes.len().min(MAX_PASSES as usize) * INFO_STRIDE as usize, 0);
+                for (i, r) in probe_ranges.iter().take(passes.len().min(MAX_PASSES as usize)).enumerate() {
+                    let info = StatInfo { tex_size, size, first: r.start, pad: [0; 3] };
+                    let at = i * INFO_STRIDE as usize;
+                    infos[at..at + std::mem::size_of::<StatInfo>()].copy_from_slice(bytemuck::bytes_of(&info));
+                }
+                self.infos.write(&dev, belt, enc, infos);
+            }
         }
+        let t = self.targets.as_ref().unwrap();
+        // Half resolution is left out where its glass is not drawn again.
+        let half_of = |u: &GlassUse| {
+            let shape = half_shapes[u.index as usize];
+            (shape != u32::MAX && u.drawn.intersects(&area)).then_some(shape)
+        };
 
-        let passes = if nothing { &[][..] } else { &plan.passes[..] };
-        infos.clear();
-        infos.resize(passes.len().min(MAX_PASSES as usize) * INFO_STRIDE as usize, 0);
-        for (i, r) in probe_ranges.iter().take(passes.len().min(MAX_PASSES as usize)).enumerate() {
-            let info = StatInfo { tex_size, size, first: r.start, pad: [0; 3] };
-            let at = i * INFO_STRIDE as usize;
-            infos[at..at + std::mem::size_of::<StatInfo>()].copy_from_slice(bytemuck::bytes_of(&info));
-        }
-        if !infos.is_empty() {
-            q.write_buffer(&self.infos, 0, infos);
-        }
-
-        let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
-        let time_this = self.timing.as_ref().filter(|t| t.state.load(Ordering::Acquire) == 0);
+        let now = Instant::now();
+        let due = self.time_all
+            || self.quality == Quality::Auto
+            || self.timed_at.is_none_or(|at| now.duration_since(at) >= TIMING_PAUSE);
+        let time_this = self.timing.as_ref().filter(|t| due && t.state.load(Ordering::Acquire) == 0);
         let mut fs = FrameStats {
-            passes: passes.len() as u32,
+            passes: 0,
             shapes: if nothing { 0 } else { plan.shapes.len() as u32 },
             glasses: data.glasses.len() as u32,
             gpu_ms: self.frame_stats.gpu_ms,
             gpu_ms_last: self.frame_stats.gpu_ms_last,
             captured_px: 0,
             redrawn_px: if nothing { 0 } else { area.area() as u64 },
-            quality: Quality::from_step(self.quality_step()),
+            quality: Quality::from_step(step),
         };
         // Everything is drawn inside the changed area only.
         let scissor = {
@@ -1834,6 +2043,11 @@ impl Renderer {
         };
 
         for (pi, p) in passes.iter().enumerate() {
+            // The first pass clears. Others may have nothing in the area.
+            if pi > 0 && !p.draws_in(&area) {
+                continue;
+            }
+            fs.passes += 1;
             let level = t.levels.get(pi).and_then(Option::as_ref);
             copied.clear();
             if let Some(lv) = level {
@@ -1912,7 +2126,7 @@ impl Renderer {
             }
             // The insides of this pass at half resolution, inside the changed
             // area grown by the reach of the filter that scales them up.
-            let halves = level.is_some() && p.glass.iter().any(|u| half_shapes[u.index as usize] != u32::MAX);
+            let halves = level.is_some() && p.glass.iter().any(|u| half_of(u).is_some());
             if halves {
                 let (hw, hh) = (t.tex.0 / 2, t.tex.1 / 2);
                 let x0 = ((area.x0 - 6.0).max(0.0) as u32 / 2).min(hw);
@@ -1936,10 +2150,8 @@ impl Renderer {
                     if let Some(lv) = level {
                         rp.set_bind_group(1, &lv.glass_group, &[]);
                     }
-                    for u in &p.glass {
-                        if half_shapes[u.index as usize] != u32::MAX {
-                            rp.draw(0..4, u.index..u.index + 1);
-                        }
+                    for u in p.glass.iter().filter(|u| half_of(u).is_some()) {
+                        rp.draw(0..4, u.index..u.index + 1);
                     }
                 }
             }
@@ -1979,9 +2191,11 @@ impl Renderer {
                 rp.set_bind_group(2, g, &[]);
                 rp.draw(0..4, c..c + 1);
             }
+            let mut glass = p.glass.iter();
             for item in &p.items {
                 match *item {
-                    Item::Shapes { start, end, image } => {
+                    Item::Shapes { drawn, .. } if !drawn.intersects(&area) => {}
+                    Item::Shapes { start, end, image, .. } => {
                         if mode != 1 {
                             mode = 1;
                             rp.set_pipeline(&self.shape_pipe);
@@ -1995,14 +2209,12 @@ impl Renderer {
                         }
                     }
                     Item::Glass(index) => {
-                        let g = &data.glasses[index as usize];
-                        let vis = Px::new(g.bounds).intersect(&Px::new(g.clip)).intersect(&area);
-                        let Some(lv) = level else { continue };
-                        if vis.empty() {
+                        // The glass of a pass is listed in the same order.
+                        let (Some(u), Some(lv)) = (glass.next(), level) else { continue };
+                        if !u.drawn.intersects(&area) {
                             continue;
                         }
-                        let half = half_shapes[index as usize];
-                        if half != u32::MAX {
+                        if let Some(half) = half_of(u) {
                             if mode != 1 {
                                 rp.set_pipeline(&self.shape_pipe);
                                 rp.set_bind_group(0, &self.shape_group, &[]);
@@ -2024,30 +2236,13 @@ impl Renderer {
             }
         }
 
-        {
-            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("present"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                timestamp_writes: time_this.map(|tm| wgpu::RenderPassTimestampWrites {
-                    query_set: &tm.set,
-                    // Without scene passes the frame starts here.
-                    beginning_of_pass_write_index: passes.is_empty().then_some(0),
-                    end_of_pass_write_index: Some(1),
-                }),
-                ..Default::default()
-            });
-            rp.set_pipeline(&self.present_pipe);
-            rp.set_bind_group(0, &t.present_group, &[]);
-            rp.draw(0..3, 0..1);
-        }
+        let timing = time_this.map(|tm| wgpu::RenderPassTimestampWrites {
+            query_set: &tm.set,
+            // Without scene passes the frame starts here.
+            beginning_of_pass_write_index: passes.is_empty().then_some(0),
+            end_of_pass_write_index: Some(1),
+        });
+        self.show(&mut enc, t, target, timing);
 
         if let Some(tm) = time_this {
             enc.resolve_query_set(&tm.set, 0..2, &tm.resolve, 0);
@@ -2060,7 +2255,11 @@ impl Renderer {
             enc.copy_buffer_to_buffer(&self.stats, 0, &self.readbacks[i].buffer, 0, n_probes as u64 * 8);
         }
         let timed = time_this.is_some();
+        self.belt.finish();
         q.submit([enc.finish()]);
+        self.belt.recall();
+        self.wrote = false;
+        self.busy = true;
 
         let arm = |buffer: &wgpu::Buffer, state: &Arc<AtomicU8>| {
             state.store(1, Ordering::Release);
@@ -2076,6 +2275,7 @@ impl Renderer {
             arm(&r.buffer, &r.state);
         }
         if timed && let Some(tm) = &mut self.timing {
+            self.timed_at = Some(now);
             tm.large = area.area() >= screen.area() * 0.25;
             arm(&tm.read, &tm.state);
         }
@@ -2085,6 +2285,43 @@ impl Renderer {
         self.plan = plan;
         self.scratch = sc;
         self.damage.dirty = dirty;
+    }
+
+    /// Shows the last frame once more, as it is.
+    pub fn draw_again(&mut self, target: &wgpu::TextureView) {
+        let Some(t) = &self.targets else { return };
+        let mut enc =
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("again") });
+        self.show(&mut enc, t, target, None);
+        self.queue.submit([enc.finish()]);
+        self.busy = true;
+    }
+
+    /// Copies the scene to `target`.
+    fn show(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        t: &Targets,
+        target: &wgpu::TextureView,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("present"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            timestamp_writes,
+            ..Default::default()
+        });
+        rp.set_pipeline(&self.present_pipe);
+        rp.set_bind_group(0, &t.present_group, &[]);
+        rp.draw(0..3, 0..1);
     }
 }
 
@@ -2267,6 +2504,127 @@ mod tests {
         assert_eq!(caps.len(), 2);
     }
 
+    /// Random numbers below `n`, the same ones in every run.
+    fn random() -> impl FnMut(u32) -> u32 {
+        let mut seed = 1u32;
+        move |n| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        }
+    }
+
+    /// The passes of random frames, against the rule worked out tile by tile
+    /// for every item. All items here overlap in height, so only their left
+    /// and right edges count.
+    #[test]
+    fn a_side_panel_and_a_bottom_bar_stay_separate_captures() {
+        let add = |list: &mut Vec<Capture>, r: [f32; 4]| add_capture(list, Capture { rect: Px::new(r), first: 1 });
+        let mut caps = Vec::new();
+        add(&mut caps, [0.0, 0.0, 256.0, 1024.0]);
+        add(&mut caps, [0.0, 896.0, 1920.0, 1024.0]);
+        assert_eq!(caps.len(), 2, "one rectangle around them would be the whole window");
+        // What fits into one of them, or continues it, adds no capture.
+        add(&mut caps, [64.0, 64.0, 128.0, 128.0]);
+        add(&mut caps, [0.0, 768.0, 1920.0, 896.0]);
+        assert_eq!(caps.len(), 2);
+        assert!(caps.iter().any(|c| c.rect.area() == 1920.0 * 256.0));
+    }
+
+    #[test]
+    fn passes_follow_from_overlap_alone() {
+        let mut next = random();
+        for round in 0..2000 {
+            let mut d = DrawData { ppp: 1.0, ..Default::default() };
+            let mut tiles = [(0u8, 0u8); (SCREEN.x1 / TILE) as usize + 1];
+            let mut want: Vec<(Vec<f32>, Vec<u32>)> = vec![Default::default(); MAX_PASSES as usize];
+            for _ in 0..next(60) {
+                let glass = next(4) == 0;
+                let x = next(480) as f32 - 40.0;
+                let (from, to) = if glass {
+                    glass_at(&mut d, x, false);
+                    (x - 21.0, x + 21.0)
+                } else {
+                    let w = [2.0, 9.0, 60.0, 300.0][next(4) as usize];
+                    shape_at(&mut d, x, w);
+                    (x - 1.0, x + w + 1.0)
+                };
+                let span = |from: f32, to: f32| {
+                    let (from, to) = (from.clamp(0.0, SCREEN.x1), to.clamp(0.0, SCREEN.x1));
+                    (from < to).then(|| (from / TILE).floor() as usize..(to / TILE).ceil() as usize)
+                };
+                let (Some(under), body) = (span(from, to), span(x - 20.0, x + 20.0)) else { continue };
+                if glass && body.is_none() {
+                    // Only its soft edge would be on the screen.
+                    continue;
+                }
+                let under = &mut tiles[under];
+                let drawn = under.iter().map(|t| t.0).max().unwrap();
+                let shade = under.iter().map(|t| t.1).max().unwrap();
+                if glass {
+                    let level = drawn.max(shade).max(1).min(MAX_PASSES as u8 - 1);
+                    want[level as usize].1.push(d.glasses.len() as u32 - 1);
+                    under.iter_mut().for_each(|t| *t = (t.0.max(level + 1), t.1));
+                    // Its shadow, which reaches no further than itself here.
+                    tiles[body.unwrap()].iter_mut().for_each(|t| t.1 = t.1.max(level));
+                } else {
+                    let level = drawn.saturating_sub(1).max(shade);
+                    want[level as usize].0.push(x);
+                    under.iter_mut().for_each(|t| t.0 = t.0.max(level + 1));
+                }
+            }
+            let p = plan(&d);
+            for (i, (shapes, glass)) in want.iter().enumerate() {
+                let (mut have, mut lenses) = (Vec::new(), Vec::new());
+                if let Some(pass) = p.passes.get(i) {
+                    for item in &pass.items {
+                        match *item {
+                            Item::Shapes { start, end, .. } => {
+                                have.extend(p.shapes[start as usize..end as usize].iter().map(|s| s.rect[0]))
+                            }
+                            Item::Glass(g) => lenses.push(g),
+                        }
+                    }
+                }
+                assert_eq!((&have, &lenses), (shapes, glass), "frame {round}, pass {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn tiles_reach_from_the_first_pixel_to_the_last() {
+        let mut next = random();
+        for _ in 0..20_000 {
+            let (a, b) = (next(60_000) as f32 / 37.0 - 300.0, next(60_000) as f32 / 37.0 - 300.0);
+            let (from, to) = (a.min(b), a.max(b));
+            let n = 30;
+            let end = (n * 32) as f32;
+            let want = (
+                (from.clamp(0.0, end) / 32.0).floor() as usize,
+                (to.clamp(0.0, end) / 32.0).ceil() as usize,
+            );
+            assert_eq!(super::tiles(from, to, 5, n), want, "{from} to {to}");
+        }
+    }
+
+    #[test]
+    fn only_blocks_that_differ_are_sent() {
+        let held: Vec<u8> = (0..2000).map(|i| (i % 251) as u8).collect();
+        assert_eq!(changed(&held, &held), 0..0);
+        assert_eq!(changed(&held, &held[..700]), 0..0);
+        assert_eq!(changed(&held, &[]), 0..0);
+        // One byte in the third block, then another in the sixth.
+        let mut new = held.clone();
+        new[600] ^= 1;
+        assert_eq!(changed(&held, &new), 512..768);
+        new[1400] ^= 1;
+        assert_eq!(changed(&held, &new), 512..1536);
+        // The end of longer data, from its first new block on.
+        new = held.clone();
+        new.extend([1, 2, 3]);
+        assert_eq!(changed(&held, &new), 1792..2003);
+        assert_eq!(changed(&[], &new), 0..2003);
+    }
+
     /// What [`Damage::find`] found, with the glass that reads again.
     struct Seen {
         area: Px,
@@ -2303,6 +2661,58 @@ mod tests {
         let near = find(&frame(570.0)).unwrap();
         assert_eq!(near.dirty, [true]);
         assert!(near.area.x0 <= 570.0 && near.area.x1 >= 620.0, "{:?}", near.area);
+    }
+
+    #[test]
+    fn a_new_picture_of_a_video_redraws_only_its_place() {
+        let screen = Px { x0: 0.0, y0: 0.0, x1: 1024.0, y1: 512.0 };
+        let mut d = DrawData { ppp: 1.0, ..Default::default() };
+        shape_at(&mut d, 100.0, 10.0);
+        shape_at(&mut d, 300.0, 10.0);
+        let Some(Cmd::Shapes { image, .. }) = d.cmds.last_mut() else { unreachable!() };
+        *image = ImageId(7);
+        let p = Renderer::plan(&d, screen, &mut Grid::default());
+        let mut damage = Damage::default();
+        damage.find(&d, &p, screen).expect("the first frame is drawn in full");
+        assert!(damage.find(&d, &p, screen).is_none());
+        *damage.versions.entry(7).or_default() += 1;
+        let area = damage.find(&d, &p, screen).unwrap().area;
+        assert!(area.x0 >= 256.0 && area.x1 <= 352.0 && area.y1 <= 96.0, "{area:?}");
+        assert!(damage.find(&d, &p, screen).is_none());
+    }
+
+    #[test]
+    fn moving_light_draws_glass_again_with_the_backdrop_it_has() {
+        let screen = Px { x0: 0.0, y0: 0.0, x1: 1024.0, y1: 512.0 };
+        let frame = |light: f32, glass: bool| {
+            let mut d = DrawData { ppp: 1.0, light: [light.sin(), -light.cos()], ..Default::default() };
+            shape_at(&mut d, 100.0, 10.0);
+            if glass {
+                glass_at(&mut d, 600.0, true);
+            }
+            d
+        };
+        let mut damage = Damage::default();
+        let mut find = |d: &DrawData| {
+            let found = damage.find(d, &Renderer::plan(d, screen, &mut Grid::default()), screen);
+            found.map(|f| Seen { area: f.area, dirty: damage.dirty.clone() })
+        };
+        find(&frame(0.0, true));
+        let turned = find(&frame(0.1, true)).unwrap();
+        assert_eq!(turned.dirty, [false]);
+        assert!(turned.area.x0 >= 512.0 && turned.area.x1 <= 704.0, "{:?}", turned.area);
+        assert!(find(&frame(0.1, true)).is_none());
+        // Glass over glass sees the glass below it change.
+        let stacked = |light: f32| {
+            let mut d = frame(light, true);
+            glass_at(&mut d, 610.0, true);
+            d
+        };
+        find(&stacked(0.1));
+        assert_eq!(find(&stacked(0.2)).unwrap().dirty, [false, true]);
+        // Nothing else shows the light.
+        find(&frame(0.2, false));
+        assert!(find(&frame(0.3, false)).is_none());
     }
 
     #[test]

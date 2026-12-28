@@ -500,32 +500,46 @@ pub fn cache_dir() -> PathBuf {
 // Subprocess runners
 // ---------------------------------------------------------------------------
 
-fn run_with_timeout(
-    mut cmd: Command,
-    timeout: Duration,
-) -> Result<(bool, Vec<u8>, Vec<u8>), YtDlpError> {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    // GUI build: never flash a console window for yt-dlp subprocesses.
+/// GUI build: never flash a console window for yt-dlp subprocesses.
+fn hide_console(cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+/// Collects a pipe on its own thread. The child blocks once a pipe fills
+/// up, so both have to be drained while it is still running.
+fn drain(
+    pipe: Option<impl std::io::Read + Send + 'static>,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    })
+}
+
+fn run_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<(bool, Vec<u8>, Vec<u8>), YtDlpError> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    hide_console(&mut cmd);
     let mut child = cmd.spawn()?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
     let started = Instant::now();
     loop {
         match child.try_wait()? {
-            Some(_status) => {
-                use std::io::Read;
-                let mut out = Vec::new();
-                let mut err = Vec::new();
-                if let Some(mut so) = child.stdout.take() {
-                    let _ = so.read_to_end(&mut out);
-                }
-                if let Some(mut se) = child.stderr.take() {
-                    let _ = se.read_to_end(&mut err);
-                }
-                let status = child.wait()?;
+            Some(status) => {
+                let out = stdout.join().unwrap_or_default();
+                let err = stderr.join().unwrap_or_default();
                 return Ok((status.success(), out, err));
             }
             None => {
@@ -617,6 +631,26 @@ pub fn download_audio_exe(
     quality_index: i32,
     sponsor_block_remove: bool,
 ) -> Result<(), YtDlpError> {
+    download_audio_exe_with(
+        exe,
+        video_id,
+        output_template,
+        quality_index,
+        sponsor_block_remove,
+        &mut |_| true,
+    )
+}
+
+/// Like [`download_audio_exe`], reporting percent complete. Returning
+/// `false` from `progress` stops the download.
+pub fn download_audio_exe_with(
+    exe: &Path,
+    video_id: &str,
+    output_template: &str,
+    quality_index: i32,
+    sponsor_block_remove: bool,
+    progress: &mut dyn FnMut(f32) -> bool,
+) -> Result<(), YtDlpError> {
     let args = download_args(
         video_id,
         output_template,
@@ -628,7 +662,9 @@ pub fn download_audio_exe(
     cmd.args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    hide_console(&mut cmd);
     let mut child = cmd.spawn()?;
+    let stderr = drain(child.stderr.take());
     use std::io::{BufRead, BufReader};
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
@@ -636,14 +672,45 @@ pub fn download_audio_exe(
             if let Some(bps) = parse_progress_speed(&line) {
                 note_download_speed(bps);
             }
+            if !progress(parse_progress_percent(&line).unwrap_or(0.)) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(YtDlpError::Failed("cancelled".into()));
+            }
         }
     }
     let status = child.wait()?;
     if status.success() {
         Ok(())
     } else {
+        let err = stderr.join().unwrap_or_default();
         Err(YtDlpError::Failed(format!(
-            "yt-dlp download exited with {status}"
+            "yt-dlp download exited with {status}: {}",
+            String::from_utf8_lossy(&err).trim()
+        )))
+    }
+}
+
+/// Parses yt-dlp progress lines like `[download]  84.4% of ...`.
+pub fn parse_progress_percent(line: &str) -> Option<f32> {
+    let rest = line.strip_prefix("[download]")?;
+    rest.split_once('%')?.0.trim().parse().ok()
+}
+
+/// Re-encodes audio the player cannot decode (such as WebM/Opus) to M4A.
+pub fn convert_to_m4a(ffmpeg: &Path, src: &Path, dest: &Path) -> Result<(), YtDlpError> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-nostdin", "-v", "error", "-y", "-i"])
+        .arg(src)
+        .args(["-vn", "-c:a", "aac", "-b:a", "192k", "-f", "ipod"])
+        .arg(dest);
+    let (ok, _, err) = run_with_timeout(cmd, Duration::from_secs(300))?;
+    if ok {
+        Ok(())
+    } else {
+        Err(YtDlpError::Failed(format!(
+            "ffmpeg: {}",
+            String::from_utf8_lossy(&err).trim()
         )))
     }
 }
@@ -739,4 +806,33 @@ fn log_cycle(dir: &Path, over_cap: bool) {
         },
         dir.display()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_subprocess_output_does_not_block() {
+        // Far more than any default pipe buffer, on both streams.
+        #[cfg(windows)]
+        let cmd = {
+            let mut cmd = Command::new("cmd");
+            cmd.args([
+                "/D",
+                "/C",
+                "for /L %i in (1,1,3000) do @(echo 0123456789012345678901234567890123456789& echo 0123456789012345678901234567890123456789 1>&2)",
+            ]);
+            cmd
+        };
+        #[cfg(not(windows))]
+        let cmd = {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "head -c 200000 /dev/zero; head -c 200000 /dev/zero >&2"]);
+            cmd
+        };
+        let (ok, out, err) = run_with_timeout(cmd, Duration::from_secs(20)).unwrap();
+        assert!(ok);
+        assert!(out.len() > 100_000 && err.len() > 100_000);
+    }
 }

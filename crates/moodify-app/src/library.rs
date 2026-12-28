@@ -123,8 +123,7 @@ impl Desk {
                 (false, false, 0.)
             };
             if interactive {
-                let menu = Menu::library_item(item);
-                self.v.right_targets.push((b, menu));
+                self.v.right_target(ui.ctx, b, || Menu::library_item(item));
             }
             ui.painter().fill(b, 14., Color::white(0.035 + h * 0.075));
             self.cover(
@@ -322,15 +321,16 @@ impl Desk {
             let t = &ts[i];
             let b = sub(area, 0., 60. * i as f32, w, 58.);
             let id = ui.make_id(("track", limit, i, &t.uri));
-            let source = editable.and_then(|l| {
-                l.uids
-                    .get(i)
-                    .filter(|x| !x.is_empty())
-                    .map(|x| (u.to_owned(), x.clone()))
-            });
+            let source = || {
+                editable.and_then(|l| {
+                    l.uids
+                        .get(i)
+                        .filter(|x| !x.is_empty())
+                        .map(|x| (u.to_owned(), x.clone()))
+                })
+            };
             self.v
-                .right_targets
-                .push((b, Menu::track(t.clone(), source.clone())));
+                .right_target(ui.ctx, b, || Menu::track(t.clone(), source()));
             let (r, _) = hit(ui, id, b, &t.title);
             let on = self.current(&t.uri);
             let inside = r.hovered
@@ -471,7 +471,7 @@ impl Desk {
             );
             ui.opacity = old_opacity;
             if dots_clicked || (r.secondary_clicked && !artist_menu) {
-                self.popup(ui.ctx, Menu::track(t.clone(), source))
+                self.popup(ui.ctx, Menu::track(t.clone(), source()))
             }
             if r.clicked() {
                 if let Route::Search(q) = &self.route {
@@ -813,10 +813,10 @@ impl Desk {
                 self.go(Route::Files)
             }
         });
-        heading(ui, "About Moodify (combined)");
+        heading(ui, "About Moodify");
         para(ui,"Space   Play / pause        Ctrl + ← / →   Previous / next        Ctrl + F   Search        L   Lyrics        Q   Queue        F11   Full screen        Esc   Close");
         let about = format!(
-            "Moodify combined {} — Moodify’s UI/playback engine with Moodify sources, library and DSP. Independent of Spotify AB. PlayPlay resources by SpotiRip-Lossless, CC BY-NC-SA 4.0.",
+            "Moodify {} — a desktop music player. Not affiliated with Spotify AB, YouTube or Discord. PlayPlay resources by SpotiRip-Lossless, CC BY-NC-SA 4.0.",
             updater::CURRENT_VERSION
         );
         para(ui, &about);
@@ -842,8 +842,8 @@ impl Desk {
         #[cfg(windows)]
         crate::setup::portable_action(ui, &mut self.setup_child);
         ui.hyperlink(
-            "View license",
-            "https://creativecommons.org/licenses/by-nc-sa/4.0/",
+            "Licenses and credits",
+            "https://github.com/Novencry/Moodify-Music-Streaming-plaform-Rust/blob/main/THIRD_PARTY.md",
         );
     }
     fn setting(&self, ui: &mut Ui, label: &str) -> Rect {

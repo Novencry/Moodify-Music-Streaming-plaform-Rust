@@ -298,6 +298,8 @@ pub struct Editor {
     deleting: Option<String>,
     last_press: Option<usize>,
     ignore_drag: Option<usize>,
+    /// The pitch slider was double-clicked and is still held.
+    pitch_reset: bool,
     manual: Option<f32>,
     redo: bool,
 }
@@ -555,7 +557,7 @@ impl Desk {
         let mut auto = self.extra.eq_preamp.is_none();
         let amp = self.player.equalizer().preamp_db();
         if ui
-            .in_rect("auto-preamp", sub(foot, 0., 2., 49., 32.), |ui| {
+            .in_rect("auto-preamp", sub(foot, 0., 6., 49., 32.), |ui| {
                 ui.add(Toggle::new(&mut auto).scale(0.75))
             })
             .changed()
@@ -685,10 +687,9 @@ impl Desk {
                 hint_color,
             );
         }
-        // Grafted Moodify DSP: loudnorm + pitch are decoded through
-        // ffmpeg at track start (see moodify-audio-engine::ffmpeg); crossfade
-        // overlaps auto-advance transitions. All three are read by the
-        // player engine, never by EqRuntime itself.
+        // For all outputs and also without the equalizer. Pitch changes in the
+        // sound that is playing; loudness is corrected by ffmpeg while the
+        // song is decoded; crossfade overlaps songs that follow each other.
         {
             let dsp_top = 432. + dy + if narrow { 41. } else { 0. };
             let slider_w = (w - 170. - 86.).max(110.);
@@ -708,7 +709,7 @@ impl Desk {
             if ui
                 .in_rect(
                     "dsp-loudnorm-toggle",
-                    sub(card, 112., dsp_top + 1., 49., 32.),
+                    sub(card, 112., dsp_top + 4., 49., 32.),
                     |ui| ui.add(Toggle::new(&mut loud_on).scale(0.75)),
                 )
                 .changed()
@@ -726,13 +727,23 @@ impl Desk {
                             .width(slider_w)
                             .scale(0.76)
                             .step(1.)
-                            .tint(ACCENT),
+                            .tint(if loud_on { ACCENT } else { FAINT }),
                     )
                 },
             );
             held |= loud_resp.held;
-            if loud_resp.changed() && loud_on {
+            // Choosing a target also switches it on.
+            if loud_resp.changed() {
                 self.extra.dsp_loudnorm_target = Some(loud_v);
+            }
+            if dsp_before.0.is_none()
+                && self.extra.dsp_loudnorm_target.is_some()
+                && moodify_playback::find_ffmpeg().is_none()
+            {
+                ui.ctx.toast(
+                    Some(Icon::Warning),
+                    "Loudnorm needs ffmpeg, which is missing. Install Moodify again.",
+                );
             }
             let loud_label = match self.extra.dsp_loudnorm_target {
                 Some(v) => format!("{v:.0} LUFS"),
@@ -746,7 +757,7 @@ impl Desk {
                 Weight::Semibold,
                 ACCENT,
             );
-            // Pitch shift (semitones, duration preserved via ffmpeg).
+            // Pitch shift in semitones. The song keeps its speed.
             dsp_row(ui, "Pitch", 1);
             let mut pitch_v = self.extra.dsp_pitch_semitones.clamp(-6., 6.);
             let pitch_resp = ui.in_rect(
@@ -755,6 +766,7 @@ impl Desk {
                 |ui| {
                     ui.add(
                         Slider::new(&mut pitch_v, -6.0..=6.)
+                            .origin(0.)
                             .width(slider_w)
                             .scale(0.76)
                             .step(0.5)
@@ -763,9 +775,14 @@ impl Desk {
                 },
             );
             held |= pitch_resp.held;
-            if pitch_resp.changed() {
+            self.v.eq.pitch_reset |= pitch_resp.double_clicked;
+            if self.v.eq.pitch_reset || pitch_resp.secondary_clicked {
+                pitch_v = 0.;
+                self.extra.dsp_pitch_semitones = 0.;
+            } else if pitch_resp.changed() {
                 self.extra.dsp_pitch_semitones = pitch_v;
             }
+            self.v.eq.pitch_reset &= pitch_resp.held;
             let pitch_label = if pitch_v == 0. {
                 "0 st".to_string()
             } else {
@@ -841,11 +858,11 @@ impl Desk {
             "6 bands   ·   Drag to adjust   ·   Double-click to reset"
         };
         let footer = sub(card, 18., card.height() - 35., w - 122., 23.);
-        if !self.extra.eq_no_spectrum && self.remote_target().is_some() {
+        if self.remote_target().is_some() {
             let hint = if narrow {
-                "Spectrum: select Moodify in Connect"
+                "Not used: select Moodify in Connect"
             } else {
-                "To see the live spectrum, select Moodify in Connect"
+                "To use these settings, select Moodify in Connect"
             };
             if link_text_ex(ui, "eq-connect", footer, hint, 12.5, Weight::Medium, ACCENT).0 {
                 self.connect.refresh();
@@ -1012,7 +1029,9 @@ impl Desk {
             };
             let t = ui.ctx.time;
             let bars = (((graph.width() / 8.) as usize).clamp(36, 132) / count) * count;
-            if t - self.v.eq.sampled >= period || self.v.eq.levels.len() != bars {
+            // A frame that comes a hair early reads the levels too, instead of
+            // asking for another one right after it.
+            if t - self.v.eq.sampled >= period - 0.001 || self.v.eq.levels.len() != bars {
                 let edges: Vec<_> = (0..=bars)
                     .map(|k| {
                         if self.v.eq.response {

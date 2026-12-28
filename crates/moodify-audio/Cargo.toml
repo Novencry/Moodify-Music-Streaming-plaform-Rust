@@ -1,8 +1,8 @@
 [package]
 name = "moodify-audio"
-version = "0.1.0"
-edition = "2021"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "yt-dlp resolver chain, search, download manager (combined tree: playback itself is moodify-audio-engine)"
 
 [dependencies]

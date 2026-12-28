@@ -1649,7 +1649,7 @@ module.exports = {
         let _ = std::fs::remove_dir_all(&base);
         let modules_dir = base.join("modules");
         let module_dir = modules_dir.join("lrclib");
-        let example_js = include_str!("../../../../tools/arch-example/provider.js");
+        let example_js = include_str!("../../../tools/arch-example/provider.js");
         write_module(
             &module_dir,
             r#"{"format":"moodify.module","formatVersion":1,"apiVersion":1,"entry":"provider.js","module":{"id":"party.lrclib","name":"LRCLIB Lyrics","version":"1.0.0","type":["lyrics_provider"],"capabilities":["getLyrics"]}}"#,

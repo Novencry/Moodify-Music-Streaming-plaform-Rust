@@ -49,6 +49,24 @@ pub fn native_frame(w: &Window, enabled: bool) {
     }
 }
 
+/// Keeps the display on while the fullscreen player is up.
+#[cfg(windows)]
+pub fn keep_awake(on: bool) {
+    use windows::Win32::System::Power::{
+        SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
+    };
+    unsafe {
+        SetThreadExecutionState(if on {
+            ES_CONTINUOUS | ES_DISPLAY_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        });
+    }
+}
+
+#[cfg(not(windows))]
+pub fn keep_awake(_on: bool) {}
+
 #[cfg(not(windows))]
 pub fn native_frame(_w: &Window, _enabled: bool) {}
 

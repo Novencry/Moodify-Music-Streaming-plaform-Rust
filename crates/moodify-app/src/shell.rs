@@ -7,7 +7,7 @@ impl Desk {
         }
         if ctx.input.take_key(Key::F11) {
             self.v.fullscreen ^= true;
-            if self.v.fullscreen {
+            if self.v.fullscreen && self.audio.now_playing.is_none() {
                 if self.v.pane == Pane::Lyrics {
                     self.show_mode(1, ctx.time)
                 }
@@ -84,7 +84,7 @@ impl Desk {
         if ctx.input.take_key(Key::Space) {
             self.toggle()
         }
-        if ctx.input.take_key(Key::Char('l')) {
+        if !self.in_cinema() && ctx.input.take_key(Key::Char('l')) {
             if self.v.expanded {
                 self.show_mode(if self.v.stage.mode == 1 { 0 } else { 1 }, ctx.time)
             } else {
@@ -95,7 +95,7 @@ impl Desk {
                 }
             }
         }
-        if ctx.input.take_key(Key::Char('q')) {
+        if !self.in_cinema() && ctx.input.take_key(Key::Char('q')) {
             self.v.pane = if self.v.pane == Pane::Queue {
                 Pane::None
             } else {
@@ -114,6 +114,9 @@ impl Desk {
         if command(ctx, Key::Down) {
             self.set_volume_active((self.audio.volume - 0.05).max(0.))
         }
+        if self.in_cinema() {
+            self.cinema_keys(ctx)
+        }
         if ctx.input.take_key(Key::Char('m')) {
             self.mute()
         }
@@ -126,6 +129,7 @@ impl Desk {
                     && self.pages.contains_key(&self.route)
                     && self.v.loading_done.is_none()
                     && !self.v.expanded
+                    && !self.v.fullscreen
                     && !self.v.editing
                     && !self.dj.open
                     && self.v.menu.is_none()
@@ -173,6 +177,24 @@ impl Desk {
             g,
             hint.or(color).unwrap_or(0x9a60ac),
         );
+        let film = ctx
+            .animate_bool(
+                Id::new("cinema-show"),
+                self.in_cinema(),
+                Tuning::new(0.35, 1.),
+            )
+            .clamp(0., 1.);
+        if film > 0.001 {
+            self.cinema(ctx, g, film);
+        } else {
+            self.v.cinema.rest()
+        }
+        if film > 0.999 {
+            // Nothing below it can be seen.
+            self.menu(ctx);
+            self.updater.show(ctx, self.extra.reduce);
+            return;
+        }
         let top = if self.v.fullscreen { 12. } else { 42. };
         let compact_target = w < 1010. || self.extra.compact;
         let fold = ctx
@@ -468,6 +490,13 @@ impl Desk {
         if self.v.search_history_open && !allowed {
             self.v.search_history_open = false;
         }
+        let shown =
+            |ctx: &mut Context, open| ctx.animate_bool(Id::new("search-history-open"), open, Tuning::SMOOTH);
+        // It is closed most of the time, and then there is nothing to list.
+        let closing = (!allowed).then(|| shown(ctx, false));
+        if closing.is_some_and(|t| t <= 0.001) {
+            return;
+        }
         let screen_w = ctx.screen.width();
         let search = self.v.search_rect;
         let items = self.history_items();
@@ -521,7 +550,7 @@ impl Desk {
             }
         }
         let open = allowed;
-        let t = ctx.animate_bool(Id::new("search-history-open"), open, Tuning::SMOOTH);
+        let t = closing.unwrap_or_else(|| shown(ctx, open));
         if t <= 0.001 {
             return;
         }
@@ -957,7 +986,11 @@ impl Desk {
                     }
                 }
                 // Keyboard navigation over the suggestion rows.
-                let display_q = self.suggest_display_queries().0;
+                let display_q = if r.focused && self.v.search_history_open {
+                    self.suggest_display_queries().0
+                } else {
+                    Vec::new()
+                };
                 if r.focused && self.v.search_history_open && !query_now.is_empty() {
                     let total = display_q.len() + self.v.suggest_songs.len();
                     if total > 0 {
@@ -1134,8 +1167,15 @@ impl Desk {
                 Route::Files,
                 self.route == Route::Files,
             ),
+            (
+                Icon::Download,
+                "Downloads",
+                Route::Downloads,
+                self.route == Route::Downloads,
+            ),
         ];
-        let step = if a.height() < 510. { 38. } else { 44. };
+        // Shrinks in short windows so the last link stays clear of Settings.
+        let step = ((a.height() - 64. - 42. - 4.) / links.len() as f32).clamp(28., 44.);
         let top = y + 64.;
         let active = links.iter().position(|v| v.3);
         let active_id = ui.make_id("nav-active");
@@ -1186,9 +1226,9 @@ impl Desk {
             ui.opacity = opacity;
         }
         if nav(ui, b, "Settings", Icon::Gear, settings_on, narrow) {
-            self.navigate_side(Route::Settings, 7)
+            self.navigate_side(Route::Settings, 8)
         }
-        let y = top + step * 6. + 14.;
+        let y = top + step * 7. + 14.;
         if b.top() - y < 45. {
             return;
         }
@@ -1231,8 +1271,7 @@ impl Desk {
                             if !ui.clip.intersects(&b) {
                                 continue;
                             }
-                            let menu = Menu::library_item(item);
-                            self.v.right_targets.push((b, menu.clone()));
+                            self.v.right_target(ui.ctx, b, || Menu::library_item(item));
                             let (r, h) = hit(ui, &item.uri, b, &item.name);
                             let on = self.route.uri() == item.uri;
                             let on = ui
@@ -1275,7 +1314,7 @@ impl Desk {
                                     Route::link(&item.uri)
                                 };
                                 if let Some(route) = route {
-                                    self.navigate_side(route, 6);
+                                    self.navigate_side(route, 7);
                                 } else {
                                     self.open(ui.ctx, &item.uri)
                                 }

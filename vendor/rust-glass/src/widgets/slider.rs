@@ -25,17 +25,24 @@ pub struct Slider<'a> {
     knob: Option<Color>,
     track: Option<Color>,
     tracking: bool,
+    origin: Option<f32>,
 }
 
 impl<'a> Slider<'a> {
     /// Creates a slider for `value` within `range`.
     pub fn new(value: &'a mut f32, range: RangeInclusive<f32>) -> Self {
-        Self { value, range, step: None, width: None, scale: 1.0, tint: None, knob: None, track: None, tracking: false }
+        Self { value, range, step: None, width: None, scale: 1.0, tint: None, knob: None, track: None, tracking: false, origin: None }
     }
     /// Follow a moving clock at the host's cadence without restarting the
     /// spring for every small update. Presses and large seeks still animate.
     pub fn tracking(mut self) -> Self {
         self.tracking = true;
+        self
+    }
+    /// Fill the track from this value instead of from the start, for a value
+    /// that can go both ways.
+    pub fn origin(mut self, value: f32) -> Self {
+        self.origin = Some(value);
         self
     }
     /// Snap to multiples of `s`.
@@ -143,10 +150,19 @@ impl Widget for Slider<'_> {
         let thumb = thumb_rect(ui.ctx, vec2(px, cy), &f);
         let glass = thumb_glass(ui.ctx, thumb, &f, knob, k);
         let step = self.step;
+        let origin = self.origin.map(|v| ox + to_x(v));
         let mut p = ui.painter();
         p.fill(track, Corner::Circular(track_h), track_c);
-        let fill = Rect { min: track.min, max: vec2(px.max(track.min.x + track_h), track.max.y) };
+        let (from, to) = match origin {
+            Some(x) => (x.min(px), x.max(px)),
+            None => (track.min.x, px.max(track.min.x + track_h)),
+        };
+        let fill = Rect { min: vec2(from, track.min.y), max: vec2(to, track.max.y) };
         p.fill(fill, Corner::Circular(track_h), accent);
+        if let Some(x) = origin {
+            let mark = Rect::from_center_size(vec2(x, cy), vec2(2.0 * k, track_h + 7.0 * k));
+            p.fill(mark, Corner::Circular(k), track_c);
+        }
         if let Some(s) = step {
             let n = (span / s).round() as i32;
             if (1..=12).contains(&n) {

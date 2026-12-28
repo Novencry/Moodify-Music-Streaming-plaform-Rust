@@ -10,12 +10,31 @@ pub enum Route {
     Item(String, u64),
     Recents(u64),
     Files,
+    Downloads,
     Settings,
     Profile,
-    Lyrics(String),
+    Lyrics(Song),
     User(String),
 }
+/// What finds a song's lyrics: Spotify by its URI, other services by name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Song {
+    pub uri: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub seconds: u64,
+}
 impl Route {
+    pub fn lyrics(t: &Track) -> Self {
+        Self::Lyrics(Song {
+            uri: t.uri.clone(),
+            title: t.title.clone(),
+            artist: t.artist_names.clone(),
+            album: t.album.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
+            seconds: t.duration_ms / 1000,
+        })
+    }
     pub fn home() -> Self {
         Self::Home(String::new())
     }
@@ -199,6 +218,7 @@ pub struct Extras {
     pub discord: bool,
     pub discord_migrated: bool,
     pub canvas: bool,
+    pub canvas_migrated: bool,
     pub reduce: bool,
     pub compact: bool,
     pub eco: bool,
@@ -294,6 +314,16 @@ impl Extras {
         self.discord = true;
         true
     }
+    /// Song videos are on by default. They used to start switched off, so this
+    /// turns them on once; switching them off afterwards is preserved.
+    pub fn migrate_canvas_default(&mut self) -> bool {
+        if self.canvas_migrated {
+            return false;
+        }
+        self.canvas_migrated = true;
+        self.canvas = true;
+        true
+    }
     pub fn toggle_mute(&mut self, current: f32) -> f32 {
         if current > 0.0 {
             self.last_volume = Some(current);
@@ -368,6 +398,7 @@ pub struct View {
     pub media_tried: bool,
     pub media_error: bool,
     pub stage: stage::Stage,
+    pub cinema: cinema::Cinema,
     pub loading_done: Option<f64>,
     pub loading_out_from: f32,
     pub loading_since: Option<f64>,
@@ -420,6 +451,15 @@ pub struct View {
     pub connect_prev_active: Option<connect::DeviceView>,
     pub connect_switch_at: f64,
 }
+impl View {
+    /// Remembers what a right click on `area` opens. Only the frame of the
+    /// click asks for it, so `menu` runs in no other one.
+    pub fn right_target(&mut self, ctx: &Context, area: Rect, menu: impl FnOnce() -> menus::Menu) {
+        if ctx.input.secondary_clicked {
+            self.right_targets.push((area, menu()))
+        }
+    }
+}
 #[derive(Clone)]
 pub struct RemoteVolume {
     pub target: String,
@@ -429,7 +469,8 @@ pub struct RemoteVolume {
 }
 pub enum SleepTimer {
     Minutes { until: std::time::Instant, minutes: u64 },
-    EndOfTrack { uri: String },
+    /// `finished` is the player's count of ended songs when it was set.
+    EndOfTrack { uri: String, finished: u64 },
 }
 
 pub fn friendly(e: &str) -> &'static str {
@@ -455,7 +496,8 @@ pub fn sidebar_index(route: &Route) -> Option<usize> {
         Route::Item(u, _) if u == LIKED => Some(3),
         Route::Recents(_) => Some(4),
         Route::Files => Some(5),
-        Route::Settings => Some(7),
+        Route::Downloads => Some(6),
+        Route::Settings => Some(8),
         _ => None,
     }
 }
@@ -549,6 +591,15 @@ mod tests {
         let mut legacy: Extras = serde_json::from_str("{\"discord\":false}").unwrap();
         assert!(legacy.migrate_discord_default());
         assert!(legacy.discord);
+    }
+    #[test]
+    fn canvas_defaults_on_with_one_time_opt_out() {
+        let mut old: Extras = serde_json::from_str("{\"canvas\":false}").unwrap();
+        assert!(old.migrate_canvas_default() && old.canvas);
+        old.canvas = false;
+        let mut restored: Extras =
+            serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(!restored.migrate_canvas_default() && !restored.canvas);
     }
     #[test]
     fn links() {

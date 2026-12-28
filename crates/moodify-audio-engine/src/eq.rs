@@ -1,4 +1,5 @@
 //! Gain staging and the filter bank shared by buffered and streaming output.
+use crate::limit::Limiter;
 use crate::spectrum::Tap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -150,11 +151,9 @@ impl EqConfig {
 }
 
 /// Combined-app DSP settings grafted from Moodify around (not inside)
-/// the EQ runtime: ffmpeg loudnorm/pitch decode and player crossfade.
+/// the EQ runtime: ffmpeg loudness, live pitch and player crossfade.
 /// Kept out of [`EqConfig`] so the existing EQ UI/profile saves, which
 /// rebuild `EqConfig` from gain curves, cannot silently reset them.
-/// Read by the player engine at track start; the audio callback and
-/// `EqRuntime` never see these.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DspSettings {
     /// EBU-style loudnorm target in LUFS (e.g. -14), `None` = off.
@@ -176,10 +175,6 @@ impl Default for DspSettings {
 }
 
 impl DspSettings {
-    /// Loudnorm/pitch need the ffmpeg decode path (see `crate::ffmpeg`).
-    pub fn needs_ffmpeg(&self) -> bool {
-        self.loudnorm_target.is_some() || self.pitch_semitones != 0.
-    }
     fn sanitized(mut self) -> Self {
         self.pitch_semitones = finite(self.pitch_semitones).clamp(-12., 12.);
         self.loudnorm_target = self
@@ -195,6 +190,8 @@ impl DspSettings {
 pub struct EqShared {
     settings: Mutex<(EqConfig, f32)>,
     dsp: Mutex<DspSettings>,
+    /// Pitch from `dsp` as f32 bits, for the audio callback.
+    pitch: AtomicU32,
     rate: AtomicU32,
     version: AtomicU64,
     pub(crate) tap: Tap,
@@ -209,6 +206,7 @@ impl EqShared {
         Self {
             settings: Mutex::new((EqConfig::default(), 0.)),
             dsp: Mutex::new(DspSettings::default()),
+            pitch: AtomicU32::new(0f32.to_bits()),
             rate: AtomicU32::new(48000),
             version: AtomicU64::new(1),
             tap: Tap::default(),
@@ -240,6 +238,10 @@ impl EqShared {
             crossfade_ms,
         }
         .sanitized();
+        self.pitch.store(guard.pitch_semitones.to_bits(), Ordering::Relaxed);
+    }
+    pub(crate) fn pitch(&self) -> f32 {
+        f32::from_bits(self.pitch.load(Ordering::Relaxed))
     }
     pub fn sample_rate(&self) -> u32 {
         self.rate.load(Ordering::Relaxed)
@@ -308,6 +310,39 @@ impl State {
     #[inline]
     fn run(&mut self, c: Biquad, x: f64) -> f64 {
         let y = c.b0 * x + c.b1 * self.x1 + c.b2 * self.x2 - c.a1 * self.y1 - c.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+}
+
+/// A filter's last sounds on both sides of a stereo pair, side by side, so
+/// that both are worked out at once.
+#[derive(Default, Clone, Copy)]
+struct Pair {
+    x1: [f64; 2],
+    x2: [f64; 2],
+    y1: [f64; 2],
+    y2: [f64; 2],
+}
+impl Pair {
+    fn new(l: &State, r: &State) -> Self {
+        Self { x1: [l.x1, r.x1], x2: [l.x2, r.x2], y1: [l.y1, r.y1], y2: [l.y2, r.y2] }
+    }
+    fn side(&self, k: usize) -> State {
+        State { x1: self.x1[k], x2: self.x2[k], y1: self.y1[k], y2: self.y2[k] }
+    }
+    /// [`State::run`] on both sides.
+    #[inline]
+    fn run(&mut self, c: &Biquad, x: [f64; 2]) -> [f64; 2] {
+        let mut y = [0.; 2];
+        for k in 0..2 {
+            y[k] = c.b0 * x[k] + c.b1 * self.x1[k] + c.b2 * self.x2[k]
+                - c.a1 * self.y1[k]
+                - c.a2 * self.y2[k];
+        }
         self.x2 = self.x1;
         self.x1 = x;
         self.y2 = self.y1;
@@ -394,8 +429,7 @@ pub(crate) struct EqRuntime {
     fx_coeffs: [Biquad; 4],
     fx_channels: Vec<EffectChannel>,
     lofi_period: u32,
-    limit: f32,
-    release: f32,
+    limiter: Limiter,
     capture: bool,
 }
 fn make_fx_channels(fs: f32, channels: usize) -> Vec<EffectChannel> {
@@ -468,8 +502,7 @@ impl EqRuntime {
             fx_coeffs: [Biquad::default(); 4],
             fx_channels: make_fx_channels(fs, channels),
             lofi_period: ((fs / 11025.).round() as u32).max(1),
-            limit: 1.,
-            release: 1. - (-1. / (0.100 * fs)).exp(),
+            limiter: Limiter::new(fs, channels.max(1)),
             capture: false,
         };
         rt.update();
@@ -680,35 +713,61 @@ impl EqRuntime {
         }
         y as f32 * self.preamp
     }
-    /// Zero-latency, channel-linked sample peak limiter after volume and fade.
+    /// Frames between a sound going into [`Self::frame`] and coming out.
+    pub(crate) fn delay(&self) -> usize {
+        self.limiter.delay()
+    }
+    /// No setting is still on its way to a new value, and no effect is heard.
+    fn settled(&self) -> bool {
+        self.current == self.target
+            && self.preamp == self.target_amp
+            && self.active_effect == EqEffect::None
+            && self.wanted_effect == EqEffect::None
+            && self.effect_mix == 0.
+    }
+    /// Any number of frames at one volume, with the same result as
+    /// [`Self::frame`] for each.
+    pub(crate) fn block(&mut self, block: &mut [f32], volume: f32) {
+        let channels = self.states.len();
+        if !self.settled() || self.count > 0 && channels != 2 {
+            block.chunks_exact_mut(channels).for_each(|f| self.frame(f, volume));
+            return;
+        }
+        self.tick = ((self.tick as usize + block.len() / channels) & 31) as u8;
+        let preamp = self.preamp;
+        if self.count == 0 {
+            block.iter_mut().for_each(|x| *x = finite(*x) * preamp * volume);
+        } else {
+            let mut bands = [(Biquad::default(), Pair::default()); 12];
+            let bands = &mut bands[..self.count];
+            for (band, &i) in bands.iter_mut().zip(&self.active) {
+                *band = (self.coeffs[i], Pair::new(&self.states[0][i], &self.states[1][i]));
+            }
+            for frame in block.chunks_exact_mut(2) {
+                let mut y = [finite(frame[0]) as f64, finite(frame[1]) as f64];
+                for (coeffs, pair) in bands.iter_mut() {
+                    y = pair.run(coeffs, y);
+                }
+                frame[0] = y[0] as f32 * preamp * volume;
+                frame[1] = y[1] as f32 * preamp * volume;
+            }
+            for ((_, pair), &i) in bands.iter().zip(&self.active) {
+                self.states[0][i] = pair.side(0);
+                self.states[1][i] = pair.side(1);
+            }
+        }
+        self.limiter.block(block);
+        if self.capture {
+            block.chunks_exact(channels).for_each(|f| self.shared.tap.push(f));
+        }
+    }
+    /// Equalizer and effects, then volume and fade, then the peak limiter.
     #[inline]
     pub(crate) fn frame(&mut self, frame: &mut [f32], volume: f32) {
-        let mut peak = 0f32;
         for (c, x) in frame.iter_mut().enumerate() {
             *x = self.process(c, *x) * volume;
-            peak = peak.max(x.abs());
         }
-        if self.enabled
-            || self.count != 0
-            || self.preamp != 1.
-            || self.effect_mix > 0.001
-            || self.active_effect != EqEffect::None
-            || self.wanted_effect != self.active_effect
-            || self.limit < 1.
-        {
-            self.limit += (1. - self.limit) * self.release;
-            if self.limit > 0.9998 {
-                self.limit = 1.;
-            }
-            if peak * self.limit > 1. {
-                self.limit = 1. / peak;
-            }
-            if self.limit < 1. {
-                for s in frame.iter_mut() {
-                    *s = (*s * self.limit).clamp(-1., 1.);
-                }
-            }
-        }
+        self.limiter.frame(frame);
         if self.capture {
             self.shared.tap.push(frame);
         }
@@ -738,29 +797,97 @@ mod tests {
         }
     }
 
+    /// Settings change while music plays, once frame by frame and once in
+    /// buffers of all sizes.
+    #[test]
+    fn a_block_is_exactly_its_frames() {
+        for channels in [2, 1, 6] {
+            let shared = [(); 2].map(|_| Arc::new(EqShared::new()));
+            let mut one = EqRuntime::new(shared[0].clone(), 48000., channels);
+            let mut all = EqRuntime::new(shared[1].clone(), 48000., channels);
+            let mut noise = 5u32;
+            let mut quick = 0;
+            for n in 0..900 {
+                let config = match n {
+                    100 => Some(EqConfig { enabled: true, ..Default::default() }),
+                    200 => Some(EqConfig {
+                        enabled: true,
+                        gains: [3., -2., 0., 4.5, 0., -6., 1., 0., 2.5, -1., 6., 3.],
+                        ..Default::default()
+                    }),
+                    400 => Some(EqConfig {
+                        enabled: true,
+                        gains: [0., 9., 0., 0., 0., 0., 0., 0., 0., 0., 0., -4.],
+                        preamp: Some(4.),
+                        ..Default::default()
+                    }),
+                    550 => Some(EqConfig {
+                        enabled: true,
+                        effect: EqEffect::ALL[n % EqEffect::ALL.len()],
+                        ..Default::default()
+                    }),
+                    650 => Some(EqConfig::default()),
+                    _ => None,
+                };
+                if let Some(config) = config {
+                    shared.iter().for_each(|s| s.configure(config));
+                }
+                one.begin_buffer();
+                all.begin_buffer();
+                quick += usize::from(all.settled());
+                let mut a: Vec<f32> = (0..[480, 1, 37, 448, 1056][n % 5] * channels)
+                    .map(|i| {
+                        noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+                        match (n, i) {
+                            (30, 3) => f32::NAN,
+                            (31, 0) => f32::INFINITY,
+                            _ => noise as f32 / u32::MAX as f32 * 2. - 1.,
+                        }
+                    })
+                    .collect();
+                let mut b = a.clone();
+                // Loud enough to need the limiter now and then.
+                let volume = [1., 0.4, 0.9, 1.6, 0.][n / 40 % 5];
+                a.chunks_exact_mut(channels).for_each(|f| one.frame(f, volume));
+                all.block(&mut b, volume);
+                let differ = a.iter().zip(&b).position(|(a, b)| a.to_bits() != b.to_bits());
+                assert_eq!(differ, None, "{channels} channels, buffer {n}");
+                assert_eq!(one.tick, all.tick);
+            }
+            assert!(quick > 500, "{quick}");
+        }
+    }
+
     #[test]
     fn limiter_links_channels_and_recovers() {
         let eq = Arc::new(EqShared::new());
         eq.configure(EqConfig::basic(true, [0.; 6]));
         let mut rt = EqRuntime::new(eq, 48000., 2);
-        let mut peak = [2., -0.8];
-        rt.frame(&mut peak, 1.);
-        assert_eq!(peak, [1., -0.4]);
-        let mut next = [0.5, 0.5];
-        rt.frame(&mut next, 1.);
-        assert!((0.25..0.26).contains(&next[0]));
-        for _ in 0..48000 {
-            rt.frame(&mut [0., 0.], 1.);
+        let delay = rt.delay();
+        // One loud frame, with quiet ones before and long after it.
+        let mut out = Vec::new();
+        for n in 0..96000 + delay {
+            let mut frame = if n == 1000 { [2., -0.8] } else { [0.5, 0.5] };
+            let volume = if n == 1000 { 1. } else { 0.5 };
+            rt.frame(&mut frame, volume);
+            if n >= delay {
+                out.push(frame);
+            }
         }
-        rt.frame(&mut peak, 0.5);
-        assert_eq!(peak, [0.5, -0.2]);
+        assert_eq!(out[1000], [1., -0.4]);
+        assert!(out[999][0] < 0.15 && out[1001][0] < 0.15, "level is down around the peak");
+        assert_eq!(out[0], [0.25, 0.25]);
+        assert!(out[1000 + 9600][0] > 0.23, "one peak must not keep the level down");
+        assert_eq!(out[95999], [0.25, 0.25]);
     }
 
     #[test]
     fn live_changes_keep_stereo_aligned_and_bypass_recovers() {
         let eq = Arc::new(EqShared::new());
         let mut rt = EqRuntime::new(eq.clone(), 44100., 2);
-        for n in 0..80000 {
+        let delay = rt.delay();
+        let wave = |n: usize| 0.8 * (n as f32 * 0.017).sin();
+        for n in 0..160_000 {
             if n % 2048 == 0 && n < 30000 {
                 let gain = if n % 4096 == 0 { 6. } else { -6. };
                 eq.configure(EqConfig {
@@ -776,13 +903,12 @@ mod tests {
             if n % 128 == 0 {
                 rt.begin_buffer();
             }
-            let s = 0.8 * (n as f32 * 0.017).sin();
-            let mut frame = [s, s];
+            let mut frame = [wave(n); 2];
             rt.frame(&mut frame, 1.);
             assert_eq!(frame[0], frame[1]);
             assert!(frame[0].abs() <= 1.);
-            if n > 79000 {
-                assert_eq!(s, frame[0]);
+            if n > 159_000 {
+                assert_eq!(wave(n - delay), frame[0]);
             }
         }
     }
@@ -804,22 +930,22 @@ mod tests {
     }
 
     #[test]
-    fn dsp_settings_sanitize_and_gate_ffmpeg() {
+    fn dsp_settings_are_sanitized() {
         let eq = EqShared::new();
-        assert!(!eq.dsp_settings().needs_ffmpeg());
+        assert_eq!(eq.pitch(), 0.);
         eq.set_dsp(Some(-99.), 99., 99_999);
         let dsp = eq.dsp_settings();
         assert_eq!(dsp.loudnorm_target, Some(-40.));
         assert_eq!(dsp.pitch_semitones, 12.);
         assert_eq!(dsp.crossfade_ms, 12_000);
-        assert!(dsp.needs_ffmpeg());
-        // Non-finite input falls back to off rather than passing poison
-        // into an ffmpeg filter string.
+        assert_eq!(eq.pitch(), 12.);
+        // Non-finite input falls back to off rather than reaching the audio
+        // callback or an ffmpeg filter string.
         eq.set_dsp(Some(f32::NAN), f32::INFINITY, 0);
         let dsp = eq.dsp_settings();
         assert_eq!(dsp.loudnorm_target, None);
         assert_eq!(dsp.pitch_semitones, 0.);
-        assert!(!dsp.needs_ffmpeg());
+        assert_eq!(eq.pitch(), 0.);
         // DSP settings are independent of the EQ curve.
         eq.set(true, &[6., 0., 0., 0., 0., 0.]);
         eq.set_dsp(Some(-14.), 0., 3000);
@@ -943,14 +1069,16 @@ mod tests {
             let mut rt = EqRuntime::new(eq, 48000., 2);
             let mut diff = 0f64;
             let mut peak = 0f32;
+            let delay = rt.delay();
+            let wave = |n: usize| (n as f32 * 0.07).sin() * 0.3;
             for n in 0..48000 {
-                let x = (n as f32 * 0.07).sin() * 0.3;
+                let x = wave(n);
                 let mut frame = [x, -x * 0.5];
                 rt.frame(&mut frame, 1.);
                 assert!(frame[0].is_finite() && frame[1].is_finite());
                 peak = peak.max(frame[0].abs()).max(frame[1].abs());
                 if n > 24000 {
-                    diff += (frame[0] - x).abs() as f64;
+                    diff += (frame[0] - wave(n - delay)).abs() as f64;
                 }
             }
             assert!(peak <= 1.00001, "{effect:?} peak={peak}");

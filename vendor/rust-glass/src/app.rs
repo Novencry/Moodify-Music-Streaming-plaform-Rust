@@ -1,6 +1,6 @@
 //! Window host: event loop, surface, clipboard, input method and the bridge
 //! to screen readers. Draws only when something changes; an idle window uses
-//! no CPU or GPU time.
+//! no CPU or GPU time, and one that nobody can see very little.
 
 use std::collections::VecDeque;
 use std::io::Write as _;
@@ -17,6 +17,7 @@ use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::color::Color;
 use crate::context::{Context, Cursor, HostCommand, Waker};
+use crate::covered::Cover;
 use crate::geometry::{Rect, vec2};
 pub use crate::gpu::{FrameStats, Quality};
 use crate::gpu::{Gpu, Renderer};
@@ -204,6 +205,21 @@ impl Trace {
     }
 }
 
+/// Without a change, the last picture is shown again after this long. A GPU
+/// that was reset is noticed then.
+const SHOW_AGAIN: Duration = Duration::from_secs(3);
+/// Time between frames while other windows hide this one. Previews in the
+/// task bar still move.
+const COVERED_PAUSE: Duration = Duration::from_millis(250);
+/// AMD's driver keeps one processor core busy until a new window has shown
+/// this many pictures, changed or not. They are shown soon after the window
+/// opens, where a window at rest would take minutes.
+const FIRST_PICTURES: u32 = 130;
+/// Time between those of them that show nothing new.
+const FIRST_PAUSE: Duration = Duration::from_millis(8);
+/// With a frame due this soon, measurements wait for it.
+const SOON: Duration = Duration::from_millis(33);
+
 /// Runs one frame of UI code, again when sizes were guessed.
 pub(crate) fn run_ui(
     ctx: &mut Context,
@@ -261,6 +277,18 @@ struct Host<A: App> {
     peaks: Peaks,
     trace: Option<Trace>,
     window_dark: Option<bool>,
+    /// Shows the next frame even if nothing changed: the surface is new, or
+    /// the system wants the window painted.
+    show_again: bool,
+    /// When the window last got a picture.
+    shown: Instant,
+    /// How many it got so far.
+    pictures: u32,
+    /// The last frame changed nothing, so nothing waited for the display.
+    skipped: bool,
+    /// Time between two refreshes of the display, once it was needed.
+    refresh: Option<Duration>,
+    cover: Cover,
 }
 
 /// Opens a window and runs `app` until the window closes.
@@ -289,6 +317,12 @@ pub fn run(options: Options, app: impl App + 'static) -> Result<(), String> {
         peaks: Peaks::default(),
         trace: Trace::open(),
         window_dark: None,
+        show_again: true,
+        shown: Instant::now(),
+        pictures: 0,
+        skipped: false,
+        refresh: None,
+        cover: Cover::new(),
     };
     el.run_app(&mut host).map_err(|e| e.to_string())?;
     match host.error {
@@ -389,7 +423,10 @@ impl<A: App> Host<A> {
             if o.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
         config.desired_maximum_frame_latency = 1;
         if !cpu { surface.configure(&gpu.device, &config); }
-        let renderer = (!cpu).then(|| Renderer::new(&gpu, format));
+        let mut renderer = (!cpu).then(|| Renderer::new(&gpu, format));
+        if let Some(renderer) = &mut renderer {
+            renderer.set_timing(self.trace.is_some());
+        }
         let raster = cpu.then(crate::raster::Raster::default);
         log::info!("rendering on {}", gpu.describe());
         Ok(Live { window, gpu, surface, config, renderer, raster, cursor: Cursor::Default, access, ime: None })
@@ -405,6 +442,7 @@ impl<A: App> Host<A> {
             live.config.width = width;
             live.config.height = height;
             if live.raster.is_none() { live.surface.configure(&live.gpu.device, &live.config); }
+            self.show_again = true;
         }
         let now = Instant::now();
         let mut interval = 0.0;
@@ -459,34 +497,51 @@ impl<A: App> Host<A> {
             renderer.upload_atlas(&mut self.ctx.text);
         } else if let Some(raster)=&mut live.raster {raster.upload(&mut self.ctx); }
 
-        let enc;
+        let mut enc = Instant::now();
+        let mut encode = Duration::ZERO;
+        self.skipped = false;
         if let Some(renderer) = &mut live.renderer {
             use wgpu::CurrentSurfaceTexture as C;
-            let frame = match live.surface.get_current_texture() {
-                C::Success(t) => t,
-                C::Suboptimal(t) => {
-                    // Use it now, reconfigure on the next frame.
-                    live.config.width = 0;
-                    t
-                }
-                C::Outdated | C::Lost => {
-                    live.surface.configure(&live.gpu.device, &live.config);
-                    self.redraw = true;
-                    return;
-                }
-                _ => {
-                    self.redraw = !live.window.is_minimized().unwrap_or(false);
-                    return;
-                }
-            };
-            enc = Instant::now();
-            let view = frame.texture.create_view(&Default::default());
-            renderer.render(&self.ctx.paint.data, &view, width, height);
+            let changed = renderer.prepare(&self.ctx.paint.data, width, height);
+            // On Windows the window keeps its last picture until it gets
+            // another one. Elsewhere it may not.
+            self.skipped = cfg!(windows)
+                && !changed
+                && !self.show_again
+                && now.duration_since(self.shown) < SHOW_AGAIN;
+            if !self.skipped {
+                encode = enc.elapsed();
+                let frame = match live.surface.get_current_texture() {
+                    C::Success(t) => t,
+                    C::Suboptimal(t) => {
+                        // Use it now, reconfigure on the next frame.
+                        live.config.width = 0;
+                        t
+                    }
+                    lost => {
+                        renderer.invalidate();
+                        self.show_again = true;
+                        if matches!(lost, C::Outdated | C::Lost) {
+                            live.surface.configure(&live.gpu.device, &live.config);
+                            self.redraw = true;
+                        } else {
+                            self.redraw = !live.window.is_minimized().unwrap_or(false);
+                        }
+                        return;
+                    }
+                };
+                // Waiting for the display does not count.
+                enc = Instant::now();
+                let view = frame.texture.create_view(&Default::default());
+                renderer.draw(&self.ctx.paint.data, &view);
+                live.window.pre_present_notify();
+                live.gpu.queue.present(frame);
+                self.shown = now;
+                self.pictures = self.pictures.saturating_add(1);
+                self.show_again = false;
+            }
             self.info.gpu = renderer.frame_stats;
-            live.window.pre_present_notify();
-            live.gpu.queue.present(frame);
         } else {
-            enc = Instant::now();
             #[cfg(windows)]
             if let Some(raster) = &mut live.raster {
                 let pixels = raster.draw(&self.ctx, width as usize, height as usize);
@@ -494,7 +549,7 @@ impl<A: App> Host<A> {
                 crate::raster::present(&live.window, pixels, width, height);
             }
         }
-        let encode_ms = enc.elapsed().as_secs_f32() * 1000.0;
+        let encode_ms = (encode + enc.elapsed()).as_secs_f32() * 1000.0;
         self.info.encode_ms = smooth(self.info.encode_ms, encode_ms);
 
         let last = FrameTimes { ui_ms, encode_ms, gpu_ms: self.info.gpu.gpu_ms_last, interval_ms: interval };
@@ -520,8 +575,9 @@ impl<A: App> Host<A> {
 
         if live.cursor != self.ctx.cursor {
             live.cursor = self.ctx.cursor;
+            live.window.set_cursor_visible(live.cursor != Cursor::Hidden);
             live.window.set_cursor(match live.cursor {
-                Cursor::Default => CursorIcon::Default,
+                Cursor::Default | Cursor::Hidden => CursorIcon::Default,
                 Cursor::Pointer => CursorIcon::Pointer,
                 Cursor::Text => CursorIcon::Text,
                 Cursor::Grab => CursorIcon::Default,
@@ -534,6 +590,31 @@ impl<A: App> Host<A> {
         self.wake_at =
             self.ctx.repaint_deadline().map(|at| self.start + Duration::from_secs_f64(at.max(0.0)));
         self.sync_window_theme();
+    }
+
+    /// Shows the last picture again until there were [`FIRST_PICTURES`], and
+    /// returns when the next one is due. Movement goes first.
+    fn first_pictures(&mut self) -> Option<Instant> {
+        if !cfg!(windows) || self.pictures == 0 || self.pictures >= FIRST_PICTURES {
+            return None;
+        }
+        let live = self.live.as_mut()?;
+        let hidden = live.window.is_minimized() == Some(true) || live.window.is_visible() == Some(false);
+        if (self.redraw || self.was_animating) && !hidden && !self.cover.covered() {
+            return None;
+        }
+        let renderer = live.renderer.as_mut()?;
+        let now = Instant::now();
+        if now >= self.shown + FIRST_PAUSE {
+            use wgpu::CurrentSurfaceTexture as C;
+            if let C::Success(frame) | C::Suboptimal(frame) = live.surface.get_current_texture() {
+                renderer.draw_again(&frame.texture.create_view(&Default::default()));
+                live.gpu.queue.present(frame);
+            }
+            self.shown = now;
+            self.pictures += 1;
+        }
+        Some(self.shown + FIRST_PAUSE)
     }
 
     /// A dark title bar on a dark theme, and the title bar colors of the
@@ -581,6 +662,8 @@ impl<A: App> Host<A> {
                         l.window.set_visible(true);
                         l.window.set_minimized(false);
                         l.window.focus_window();
+                        self.cover.visible();
+                        self.show_again = true;
                         self.redraw = true;
                     }
                 }
@@ -689,6 +772,9 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
         if self.live.is_some() {
             return;
         }
+        // Raw mouse and keyboard input is not used, and would wake the window
+        // for every step of the mouse anywhere on the screen.
+        el.listen_device_events(winit::event_loop::DeviceEvents::Never);
         match self.create(el) {
             Ok(l) => {
                 self.app.host_window(l.window.clone());
@@ -733,6 +819,8 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             }
             WindowEvent::RedrawRequested => {
                 self.redraw = false;
+                // On Windows only the system asks this way.
+                self.show_again = true;
                 self.frame();
                 dirty = false;
             }
@@ -812,11 +900,33 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             }
             WindowEvent::Ime(Ime::Preedit(t, c)) => self.events.push(Event::Preedit(t, c)),
             WindowEvent::Ime(Ime::Disabled) => self.events.push(Event::Preedit(String::new(), None)),
-            WindowEvent::Focused(f) => self.events.push(Event::Focus(f)),
+            WindowEvent::Focused(f) => {
+                self.events.push(Event::Focus(f));
+                self.show_again = true;
+                if f {
+                    self.cover.visible();
+                }
+            }
             WindowEvent::DroppedFile(p) => self.app.file_dropped(&mut self.ctx, &p),
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {}
-            WindowEvent::Occluded(false) | WindowEvent::ThemeChanged(_) => {}
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.show_again = true;
+                self.refresh = None;
+                self.cover.visible();
+            }
+            WindowEvent::Occluded(false) => {
+                self.show_again = true;
+                self.cover.visible();
+            }
+            WindowEvent::ThemeChanged(_) => self.show_again = true,
+            WindowEvent::Moved(_) => {
+                // It may be on another display now.
+                self.refresh = None;
+                dirty = false;
+            }
             _ => dirty = false,
+        }
+        if dirty && label != "input" {
+            self.cover.visible();
         }
         self.redraw |= dirty;
         if dirty
@@ -829,6 +939,20 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.next_frame(el);
+        if let Some(at) = self.first_pictures() {
+            match el.control_flow() {
+                ControlFlow::Poll => {}
+                ControlFlow::Wait => el.set_control_flow(ControlFlow::WaitUntil(at)),
+                ControlFlow::WaitUntil(other) => el.set_control_flow(ControlFlow::WaitUntil(at.min(other))),
+            }
+        }
+    }
+}
+
+impl<A: App> Host<A> {
+    /// Draws the frame that is due, and sleeps until the next one.
+    fn next_frame(&mut self, el: &ActiveEventLoop) {
         self.run_commands(el);
         let Some(live) = &mut self.live else { return };
         let now = Instant::now();
@@ -849,24 +973,54 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             self.wake_at = None;
             self.redraw = true;
         }
+        let was_covered = self.cover.covered();
+        let covered = self.cover.update(&live.window, now);
+        if was_covered && !covered {
+            // What it shows is a moment old.
+            self.redraw = true;
+            self.last = now.checked_sub(COVERED_PAUSE).unwrap_or(now);
+        }
+        // Nobody sees the way a movement takes, so it is done at once.
+        self.ctx.longest_step = if covered { COVERED_PAUSE.as_secs_f32() } else { Context::LONGEST_STEP };
         if self.redraw {
-            if let Some(dt) = self.app.frame_limit() {
-                let ready = self.last + dt;
-                if now < ready {
-                    el.set_control_flow(ControlFlow::WaitUntil(ready));
-                    return;
-                }
+            let mut pace = self.app.frame_limit().unwrap_or_default();
+            if self.skipped {
+                // Nothing was shown, so the display did not hold it back.
+                pace = pace.max(*self.refresh.get_or_insert_with(|| refresh_of(&live.window)));
             }
-            live.window.request_redraw();
-            el.set_control_flow(ControlFlow::Wait);
+            if covered {
+                pace = pace.max(COVERED_PAUSE);
+            }
+            let ready = self.last + pace;
+            if now < ready {
+                let until = if covered { ready.min(self.cover.next()) } else { ready };
+                el.set_control_flow(ControlFlow::WaitUntil(until));
+                return;
+            }
+            if !cfg!(windows) {
+                live.window.request_redraw();
+                el.set_control_flow(ControlFlow::Wait);
+                return;
+            }
+            // Input that arrived is handled by now. Asking the system for a
+            // paint message first would only come back here.
+            self.redraw = false;
+            self.frame();
+            self.run_commands(el);
+            // The loop comes right back to plan the next frame.
+            el.set_control_flow(ControlFlow::Poll);
             return;
         }
-        // Nothing to draw, but measurements may still be on their way.
+        // Nothing to draw, but measurements may still be on their way. A
+        // frame that comes soon looks at them anyway.
         let mut until = self.wake_at;
-        if let Some(renderer)=&mut live.renderer && renderer.stats_pending() {
+        if let Some(renderer) = &mut live.renderer
+            && until.is_none_or(|at| at > now + SOON)
+            && renderer.stats_pending()
+        {
             let stats = renderer.poll_stats();
             if self.ctx.apply_stats(stats) {
-                live.window.request_redraw();
+                self.redraw = true;
             }
             let soon = now + Duration::from_millis(8);
             until = Some(until.map_or(soon, |at| at.min(soon)));
@@ -876,6 +1030,12 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             None => ControlFlow::Wait,
         });
     }
+}
+
+/// Time between two refreshes of the display that shows the window.
+fn refresh_of(window: &Window) -> Duration {
+    let rate = window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
+    Duration::from_secs_f64(1000.0 / f64::from(rate.filter(|r| *r > 0).unwrap_or(60_000)))
 }
 
 /// Center the window on its monitor, smaller if it would not fit.

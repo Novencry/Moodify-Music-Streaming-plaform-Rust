@@ -1,0 +1,17 @@
+{
+  "format": "moodify.module",
+  "formatVersion": 1,
+  "apiVersion": 1,
+  "entry": "provider.js",
+  "module": {
+    "id": "party.lrclib",
+    "name": "LRCLIB Lyrics",
+    "version": "1.0.0",
+    "author": "Moodify",
+    "description": "Synced and plain lyrics from LRCLIB (lrclib.net).",
+    "license": "MIT",
+    "type": ["lyrics_provider"],
+    "capabilities": ["getLyrics"],
+    "requiredRuntimeFeatures": ["fetch@1", "songContext@1"]
+  }
+}

@@ -21,6 +21,7 @@ impl Default for Tap {
     }
 }
 impl Tap {
+    #[allow(deprecated)] // Its new name, `try_update`, needs a very recent Rust.
     pub fn requested(&self) -> bool {
         self.lease
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))

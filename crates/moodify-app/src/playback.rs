@@ -1,6 +1,5 @@
 use super::*;
 use menus::Menu;
-use worker::{FPS, VH, VW};
 const CANVAS_RETRY_DELAYS: [f64; 3] = [1.5, 4., 10.];
 fn canvas_retry_delay(failures: u32) -> f64 {
     CANVAS_RETRY_DELAYS[(failures.saturating_sub(1) as usize).min(CANVAS_RETRY_DELAYS.len() - 1)]
@@ -12,8 +11,14 @@ pub struct Movie {
     pub info: Option<canvas::CanvasInfo>,
     pub meta_task: Option<tokio::task::JoinHandle<()>>,
     pub task: Option<tokio::task::JoinHandle<()>>,
-    pub frames: Vec<Arc<Vec<u8>>>,
-    pub start: f64,
+    /// The downloaded file, so that opening the panel again needs no network.
+    pub clip: Option<Arc<Vec<u8>>>,
+    film: Option<film::Film>,
+    now: Option<film::Picture>,
+    /// When the next picture is to be shown, and how long that is from now.
+    due: f64,
+    left: f64,
+    light: Option<[[f32; 3]; 2]>,
     pub last_visible: f64,
     pub token: u64,
     pub meta_retry_at: f64,
@@ -21,7 +26,6 @@ pub struct Movie {
     pub video_retry_at: f64,
     pub video_failures: u32,
     tex: Option<ImageId>,
-    last: usize,
 }
 impl Movie {
     pub fn busy(&self) -> bool {
@@ -43,10 +47,18 @@ impl Movie {
         if let Some(id) = self.tex.take() {
             ctx.remove_image(id)
         }
-        self.frames.clear();
-        self.last = 0;
+        self.stop_video();
         self.video_retry_at = 0.;
         self.video_failures = 0;
+    }
+    fn stop_video(&mut self) {
+        self.film = None;
+        self.now = None;
+        self.light = None;
+    }
+    /// There is a picture to show.
+    pub fn ready(&self) -> bool {
+        self.now.is_some()
     }
     pub fn next_token(&mut self) -> u64 {
         self.token = self.token.wrapping_add(1).max(1);
@@ -76,17 +88,20 @@ impl Movie {
         self.meta_failures = self.meta_failures.saturating_add(1);
         self.meta_retry_at = now + canvas_retry_delay(self.meta_failures);
     }
-    pub fn video_loaded(&mut self, now: f64, frames: Vec<Arc<Vec<u8>>>) {
-        self.frames = frames;
+    pub fn video_loaded(&mut self, now: f64, clip: Arc<Vec<u8>>, mut film: film::Film) {
+        self.stop_video();
+        self.clip = Some(clip);
         self.available = Some(true);
-        self.video_failures = 0;
         self.video_retry_at = 0.;
-        self.start = now;
-        self.last = 0;
+        if let Some(p) = film.first.take() {
+            self.left = p.time;
+            self.due = now + p.time;
+            self.now = Some(p);
+        }
+        self.film = Some(film);
     }
     pub fn video_failed(&mut self, now: f64) {
-        self.frames.clear();
-        self.last = 0;
+        self.stop_video();
         self.video_failures = self.video_failures.saturating_add(1);
         if self.video_failures >= 3 {
             self.available = Some(false);
@@ -95,59 +110,66 @@ impl Movie {
             self.video_retry_at = now + canvas_retry_delay(self.video_failures);
         }
     }
-    pub fn light(&self) -> Option<(Color, Color)> {
-        let data = self.frames.get(self.last)?;
-        let w = VW as usize;
-        let h = VH as usize;
-        let sample = |ox: usize| {
-            let (mut y, mut u, mut v) = (0., 0., 0.);
-            for j in 0..8 {
-                for i in 0..8 {
-                    let row = (j * 2 + 1) * h / 16;
-                    let col = ox + (i * 2 + 1) * w / 32;
-                    let uv = w * h + row / 2 * w + (col & !1);
-                    y += data[row * w + col] as f32;
-                    u += data[uv] as f32;
-                    v += data[uv + 1] as f32
+    /// Colors of the left and right half, for the glow around the video.
+    pub fn light(&mut self) -> Option<(Color, Color)> {
+        let p = self.now.as_ref()?;
+        let new = p.layout.light(&p.data);
+        // The glow is so faint that smaller steps cannot be seen, and while it
+        // stands still only the video itself has to be drawn again.
+        let old = self.light.get_or_insert(new);
+        if old.iter().flatten().zip(new.iter().flatten()).any(|(a, b)| (a - b).abs() > 3.) {
+            *old = new
+        }
+        let color = |c: [f32; 3]| {
+            Color::hex((c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32)
+        };
+        Some((color(old[0]), color(old[1])))
+    }
+    /// Moves on to the picture for this moment. True when it is a new one.
+    fn advance(&mut self, now: f64, playing: bool) -> bool {
+        if !playing {
+            self.due = now + self.left;
+            return false;
+        }
+        let mut new = false;
+        while now >= self.due {
+            match self.film.as_ref().map(film::Film::next) {
+                Some(Ok(Some(p))) => {
+                    self.due += p.time;
+                    if now - self.due > 0.1 {
+                        // Far behind, e.g. a covered window: carry on from here.
+                        self.due = now + p.time
+                    }
+                    self.now = Some(p);
+                    new = true
+                }
+                Some(Ok(None)) => break,
+                _ => {
+                    self.video_failed(now);
+                    return false;
                 }
             }
-            let (y, u, v) = (y / 64., (u / 64. - 128.) * 1.72, (v / 64. - 128.) * 1.72);
-            let channel = |x: f32| x.clamp(0., 255.) as u32;
-            Color::hex(
-                (channel(y + 1.57 * v) << 16)
-                    | (channel(y - 0.18 * u - 0.47 * v) << 8)
-                    | channel(y + 1.85 * u),
-            )
-        };
-        Some((sample(0), sample(w / 2)))
+        }
+        self.left = (self.due - now).max(0.);
+        new
     }
     pub fn draw(&mut self, ui: &mut Ui, a: Rect, playing: bool) {
-        if self.frames.is_empty() {
-            return;
-        }
+        let new = self.advance(ui.ctx.time, playing);
+        let Some(p) = &self.now else { return };
         if playing {
-            let dt = (ui.ctx.time - self.start) * FPS;
-            ui.ctx.request_repaint_after(Duration::from_secs_f64(
-                ((1. - dt.fract()) / FPS).max(0.005),
-            ))
-        } else {
-            self.start = ui.ctx.time - self.last as f64 / FPS
+            ui.ctx
+                .request_repaint_after(Duration::from_secs_f64(self.left.max(0.004)))
         }
-        let idx = if playing {
-            ((ui.ctx.time - self.start) * FPS) as usize % self.frames.len()
-        } else {
-            self.last
-        };
-        if idx != self.last || self.tex.is_none() {
+        let l = p.layout;
+        if new || self.tex.is_none() {
             self.tex = ui
                 .ctx
-                .upload_nv12(self.tex, VW, VH, self.frames[idx].clone());
-            self.last = idx
+                .upload_nv12(self.tex, l.pitch, l.rows, p.data.clone());
         }
         if let Some(id) = self.tex {
             let mut p = ui.painter();
             let mask = p.add_mask(a, 30., false, Default::default());
-            p.with_mask(mask, |p| p.video_nv12(a, id, VW, VH))
+            p.with_mask(mask, |p| p.video_nv12(a, id, l.crop, l.limited, l.bt601))
         }
     }
 }
@@ -451,10 +473,9 @@ impl Desk {
                 if r.clicked() {
                     self.expand_player(ui.ctx.time)
                 }
-                self.v.right_targets.push((
-                    cover.union(title).union(ar),
-                    Menu::track(t.clone(), None),
-                ));
+                self.v.right_target(ui.ctx, cover.union(title).union(ar), || {
+                    Menu::track(t.clone(), None)
+                });
                 let mut artist_targets = Vec::new();
                 let artist_hit = artist_links(
                     ui,
@@ -722,8 +743,7 @@ impl Desk {
                     if let Some(t) = &audio.now_playing {
                         let b = row(ui, 68.);
                         self.v
-                            .right_targets
-                            .push((b, Menu::track(t.clone(), None)));
+                            .right_target(ui.ctx, b, || Menu::track(t.clone(), None));
                         surface(ui, b, 17., 0.3);
                         self.cover(ui, sub(b, 7., 7., 54., 54.), &t.art, false, Icon::Music);
                         text(
@@ -801,8 +821,7 @@ impl Desk {
                             }
                             let t = &item.track;
                             self.v
-                                .right_targets
-                                .push((b, Menu::track(t.clone(), None)));
+                                .right_target(ui.ctx, b, || Menu::track(t.clone(), None));
                             let (r, h) = hit(ui, n, b, &t.title);
                             ui.painter().fill(b, 14., Color::white(h * 0.09));
                             self.cover(ui, sub(b, 4., 6., 46., 46.), &t.art, false, Icon::Music);
@@ -929,9 +948,26 @@ mod tests {
         m.video_failed(12.);
         assert_eq!(m.available, Some(false));
         assert!(!m.video_due(100.));
-        m.video_loaded(20., vec![Arc::new(vec![0; 16])]);
+        let clip = || Arc::new(vec![0; 288 * 512 * 3 / 2]);
+        let film = film::Film::of(vec![clip()], 288, 512, 20.).unwrap();
+        m.video_loaded(20., clip(), film);
         assert_eq!(m.available, Some(true));
-        assert_eq!(m.frames.len(), 1);
+        assert!(m.ready() && m.clip.is_some());
         assert!(m.video_due(20.));
+    }
+    #[test]
+    fn canvas_keeps_its_own_time() {
+        let pictures = (0..4).map(|i| Arc::new(vec![i; 288 * 512 * 3 / 2])).collect();
+        let film = film::Film::of(pictures, 288, 512, 20.).unwrap();
+        let mut m = Movie::default();
+        m.video_loaded(10., Default::default(), film);
+        std::thread::sleep(Duration::from_millis(50));
+        let shown = |m: &Movie| m.now.as_ref().unwrap().data[0];
+        assert!(!m.advance(10.04, true) && shown(&m) == 0);
+        assert!(m.advance(10.051, true) && shown(&m) == 1);
+        // A pause keeps the picture, however long it takes.
+        assert!(!m.advance(10.06, true));
+        assert!(!m.advance(99., false) && !m.advance(99.03, true));
+        assert!(m.advance(99.05, true) && shown(&m) == 2);
     }
 }

@@ -3,7 +3,7 @@
 //! read immutable snapshots.
 
 use moodify_audio_engine::{DecodedAudio, FfmpegDecoder, PacketDecoder, Player as AudioOutput, StreamDecoder};
-pub use moodify_audio_engine::{EQ_BANDS, EQ_FREQUENCIES, EQ_MAX_DB};
+pub use moodify_audio_engine::{find_ffmpeg, EQ_BANDS, EQ_FREQUENCIES, EQ_MAX_DB};
 pub use moodify_audio_engine::{eq::{DspSettings, EqConfig, EqEffect, EqShared, BASIC, PRO_FREQ}, Spectrum};
 use moodify_spotify::catalog::{self, Track};
 use moodify_spotify::{ApiClient, AudioCache, AuthSession, SpClient, SpotifyError};
@@ -66,6 +66,9 @@ pub struct PlayerState {
     pub error_serial: u64,
     pub error: Option<String>,
     pub format_label: String,
+    /// The current Spotify song is playing from YouTube, so Spotify must
+    /// not be told it was streamed there.
+    pub from_youtube: bool,
     pub dj_level: f32,
     pub upcoming: Arc<Vec<UpcomingItem>>,
 }
@@ -93,6 +96,7 @@ impl Default for PlayerState {
             error_serial: 0,
             error: None,
             format_label: String::new(),
+            from_youtube: false,
             dj_level: 0.,
             upcoming: Arc::new(Vec::new()),
         }
@@ -111,6 +115,11 @@ impl PlayerState {
 
 /// Commands accepted by the player service.
 pub enum PlayerCommand {
+    #[cfg(test)]
+    LoseDevice,
+    /// Asks whether the output device rests.
+    #[cfg(test)]
+    DeviceRests(std::sync::mpsc::Sender<bool>),
     PlayContext {
         label: String,
         uri: String,
@@ -151,6 +160,8 @@ pub enum PlayerCommand {
     PlayUpcoming(usize),
     AppendDj { revision: u64, tracks: Vec<Track> },
     SkipDjSpeech(bool),
+    /// Stop when this song has ended, with the next one ready but paused.
+    StopAfterTrack(bool),
     Stop,
     /// Replaces the context/volume without starting playback (used for restore).
     Restore {
@@ -163,12 +174,34 @@ pub enum PlayerCommand {
     },
 }
 
+/// What the player shows the app.
+#[derive(Default)]
+struct Shared {
+    state: Mutex<Arc<PlayerState>>,
+    /// What to call at the next change, see [`Player::on_change`].
+    change: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Shared {
+    fn get(&self) -> Arc<PlayerState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set(&self, state: PlayerState) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(state);
+        let change = self.change.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(call) = change {
+            call()
+        }
+    }
+}
+
 /// A handle to the background player service.
 #[derive(Clone)]
 pub struct Player {
     eq: Arc<EqShared>,
     tx: Sender<PlayerCommand>,
-    shared: Arc<Mutex<Arc<PlayerState>>>,
+    shared: Arc<Shared>,
 }
 
 impl Player {
@@ -181,7 +214,7 @@ impl Player {
 
     pub fn spawn_with(session: AuthSession, cache: AudioCache) -> Self {
         let (tx, rx) = mpsc::channel::<PlayerCommand>();
-        let shared = Arc::new(Mutex::new(Arc::new(PlayerState::default())));
+        let shared = Arc::new(Shared::default());
         let shared2 = shared.clone();
         let eq = Arc::new(EqShared::new());
         let output_eq = eq.clone();
@@ -200,7 +233,20 @@ impl Player {
 
     /// Cheap snapshot of the full player state.
     pub fn snapshot(&self) -> Arc<PlayerState> {
-        self.shared.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.shared.get()
+    }
+
+    /// Calls `call` once, on the player's thread, as soon as there is another
+    /// state than `seen`. Returns false, and forgets `call`, if there already
+    /// is. Only the last one given is kept.
+    pub fn on_change(&self, seen: &Arc<PlayerState>, call: impl FnOnce() + Send + 'static) -> bool {
+        let keep = |call| *self.shared.change.lock().unwrap_or_else(|e| e.into_inner()) = call;
+        keep(Some(Box::new(call)));
+        let current = Arc::ptr_eq(&self.shared.get(), seen);
+        if !current {
+            keep(None)
+        }
+        current
     }
 
     pub fn send(&self, cmd: PlayerCommand) {
@@ -252,9 +298,9 @@ impl Player {
 
     /// Grafted Moodify DSP around the EQ: ffmpeg loudnorm (`None` = off,
     /// LUFS units), duration-preserving pitch shift in semitones, and
-    /// auto-advance crossfade length. Loudnorm/pitch take effect at the
-    /// next track start (decode source is chosen per track); crossfade
-    /// is read live by the engine loop.
+    /// auto-advance crossfade length. Pitch glides to its new value in the
+    /// audio that is playing. A loudnorm change reopens the current track at
+    /// the same position; crossfade is read live by the engine loop.
     pub fn set_dsp(&self, loudnorm_target: Option<f32>, pitch_semitones: f32, crossfade_ms: u32) {
         self.eq.set_dsp(loudnorm_target, pitch_semitones, crossfade_ms);
     }
@@ -309,6 +355,7 @@ impl Player {
 }
 
 /// Pure queue/context state machine, independent of audio I/O.
+#[derive(Clone)]
 pub struct QueueModel {
     pub context_tracks: Vec<Track>,
     pub context_label: String,
@@ -582,6 +629,20 @@ impl QueueModel {
         None
     }
 
+    /// The song [`Self::next_track`] is going to pick at the end of this one,
+    /// or `None` if that is not certain yet.
+    fn following(&self) -> Option<Track> {
+        let item = self.upcoming(1).pop()?;
+        if let (true, UpcomingSource::Context(i)) = (self.shuffle, item.source) {
+            // A shuffled list is shuffled again each time it starts over.
+            let rest = self.shuffle_order.get(self.shuffle_pos + 1..)?;
+            if self.shuffle_order.len() != self.context_tracks.len() || !rest.contains(&i) {
+                return None;
+            }
+        }
+        item.track.is_playable().then_some(item.track)
+    }
+
     /// Returns the previous track (caller handles >3s restart behavior itself).
     pub fn previous_track(&mut self) -> Option<Track> {
         let len = self.context_tracks.len();
@@ -806,15 +867,64 @@ struct AutoplayJob {
     rx: Receiver<Result<Vec<Track>, String>>,
 }
 
+/// How long the loudness slider must rest before it is applied.
+const DSP_REST: Duration = Duration::from_millis(300);
+/// How long a song is paused before the output device rests too.
+const DEVICE_REST: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 10_000 });
+/// How often a paused player looks around. A command wakes it at once.
+const PAUSED_LOOK: Duration = Duration::from_millis(250);
+
 struct PrefetchJob {
     uri: String,
+    /// The same song on YouTube, if Spotify can't deliver it.
+    fallback: Option<Track>,
     cache: AudioCache,
     prefetching: Arc<Mutex<HashSet<String>>>,
+    refused: Arc<Mutex<HashSet<String>>>,
 }
+
+/// Opens a file for playing: through ffmpeg if its loudness has to change and
+/// ffmpeg can do it, otherwise directly.
+fn open_file(
+    path: &std::path::Path,
+    duration_ms: u64,
+    loudness: Option<f32>,
+) -> Result<Box<dyn PacketDecoder>, String> {
+    if let Some(target) = loudness {
+        if let Ok(decoder) = FfmpegDecoder::file(path, duration_ms, Some(target)) {
+            return Ok(Box::new(decoder));
+        }
+    }
+    // Spotify puts a page of its own in front of its songs, which only
+    // `cached` can read.
+    let decoder = StreamDecoder::file(path).or_else(|e| {
+        std::fs::File::open(path)
+            .map_err(|e| e.to_string())
+            .and_then(StreamDecoder::cached)
+            .map_err(|_| e)
+    })?;
+    Ok(Box::new(decoder))
+}
+
+/// The next song, opened a little early so it can follow without a gap.
+struct Following {
+    track: Track,
+    format: u32,
+    from_youtube: bool,
+    /// Loudness target it is opened with.
+    loudness: Option<f32>,
+    /// Its decoder, from the thread that opens it. `None` once the output has it.
+    opening: Option<Receiver<Option<Box<dyn PacketDecoder>>>>,
+    label: String,
+    audio_ms: u64,
+}
+
+/// How long before the end of a song the next one is opened.
+const FOLLOW_MS: u64 = 8000;
 
 struct Engine {
     output: Option<String>,
-    shared: Arc<Mutex<Arc<PlayerState>>>,
+    shared: Arc<Shared>,
     rx: Receiver<PlayerCommand>,
     sp: SpClient,
     session: AuthSession,
@@ -825,9 +935,24 @@ struct Engine {
     player: Option<AudioOutput>,
     pending: Option<Track>,
     pending_seek: Option<u64>,
+    /// Loudness target the current track was opened with.
+    opened_loudness: Option<f32>,
+    following: Option<Following>,
+    /// When a next song was last looked for, and one that can't follow.
+    follow_tried: Option<Instant>,
+    follow_skip: Option<String>,
+    /// Length of the audio itself, which can differ from the track's details.
+    audio_ms: u64,
+    /// How many outputs in a row were lost as soon as they were opened.
+    losses: u8,
+    /// See [`PlayerCommand::StopAfterTrack`].
+    stop_after: bool,
     transfer_sync: Option<(Instant, u64, String)>,
     stop_requested: bool,
     prefetching: Arc<Mutex<HashSet<String>>>,
+    /// Songs Spotify couldn't deliver when they were last fetched ahead, so
+    /// their YouTube version was fetched instead.
+    refused: Arc<Mutex<HashSet<String>>>,
     prefetch_tx: Sender<PrefetchJob>,
     autoplay: Option<AutoplayJob>,
     autoplay_suppress: Option<(String, String)>,
@@ -842,13 +967,15 @@ struct Engine {
     /// Converted to an active ramp in `start_output`, when the incoming
     /// track actually starts (so load time doesn't eat the fade window).
     crossfade_pending: Option<(u64, f32)>,
+    /// Where the outgoing song ends, in ms.
+    ending_at: u64,
     /// Active ramp: (started_at, duration_ms, base volume).
     crossfade_ramp: Option<(Instant, u64, f32)>,
 }
 
 impl Engine {
     fn new(
-        shared: Arc<Mutex<Arc<PlayerState>>>,
+        shared: Arc<Shared>,
         rx: Receiver<PlayerCommand>,
         sp: SpClient,
         session: AuthSession,
@@ -901,7 +1028,16 @@ impl Engine {
                             .await;
                         }
                     } else if job.cache.open(&job.uri).is_none() {
-                        let _ = sp.fetch_decrypted_ogg_cached(&job.uri, Some(&job.cache)).await;
+                        let got = sp.fetch_decrypted_ogg_cached(&job.uri, Some(&job.cache)).await;
+                        if let (Err(_), Some(song)) = (got, job.fallback) {
+                            let found = tokio::task::spawn_blocking(move || {
+                                moodify_bridge::resolve_to_path(&song).is_ok()
+                            })
+                            .await;
+                            if let (Ok(true), Ok(mut guard)) = (found, job.refused.lock()) {
+                                guard.insert(job.uri.clone());
+                            }
+                        }
                     }
                     drop(permit);
                     if let Ok(mut guard) = job.prefetching.lock() {
@@ -923,9 +1059,17 @@ impl Engine {
             player: None,
             pending: None,
             pending_seek: None,
+            opened_loudness: None,
+            following: None,
+            follow_tried: None,
+            follow_skip: None,
+            audio_ms: 0,
+            losses: 0,
+            stop_after: false,
             transfer_sync: None,
             stop_requested: false,
             prefetching: Arc::new(Mutex::new(HashSet::new())),
+            refused: Arc::new(Mutex::new(HashSet::new())),
             prefetch_tx,
             autoplay: None,
             autoplay_suppress: None,
@@ -935,6 +1079,7 @@ impl Engine {
             dj_levels: Vec::new(),
             ending_player: None,
             crossfade_pending: None,
+            ending_at: 0,
             crossfade_ramp: None,
         }
     }
@@ -1158,8 +1303,10 @@ impl Engine {
         }
         let job = PrefetchJob {
             uri: uri.to_string(),
+            fallback: None,
             cache: self.cache.clone(),
             prefetching: self.prefetching.clone(),
+            refused: self.refused.clone(),
         };
         if self.prefetch_tx.send(job).is_err() {
             if let Ok(mut guard) = self.prefetching.lock() {
@@ -1197,11 +1344,17 @@ impl Engine {
                 return;
             }
         }
+        let fallback = moodify_bridge::youtube_version(&next);
         let uri = next.uri;
+        if let Ok(mut guard) = self.refused.lock() {
+            guard.remove(&uri);
+        }
         let job = PrefetchJob {
             uri: uri.clone(),
+            fallback,
             cache: self.cache.clone(),
             prefetching: self.prefetching.clone(),
+            refused: self.refused.clone(),
         };
         if self.prefetch_tx.send(job).is_err() {
             if let Ok(mut guard) = self.prefetching.lock() {
@@ -1211,8 +1364,7 @@ impl Engine {
     }
 
     fn publish(&self) {
-        let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        *g = Arc::new(self.state.clone());
+        self.shared.set(self.state.clone())
     }
 
     fn sync_queue_state(&mut self) {
@@ -1227,8 +1379,15 @@ impl Engine {
         self.state.upcoming = Arc::new(self.queue.upcoming(64));
     }
 
+    /// Fades out whatever can be heard: the song and, during a crossfade, the
+    /// one before it.
     fn fade_player(&mut self) {
-        if let Some(player) = self.player.take() {
+        let before = self.ending_player.take();
+        self.cancel_crossfade();
+        if let Some(player) = &before {
+            player.pause();
+        }
+        for player in self.player.take().into_iter().chain(before) {
             player.fade_out(Duration::from_millis(190));
         }
     }
@@ -1239,44 +1398,167 @@ impl Engine {
         self.state.paused = false;
         self.state.error = Some(message);
         self.state.error_serial = self.state.error_serial.wrapping_add(1);
-        self.player = None;
-        self.ending_player = None;
-        self.crossfade_pending = None;
-        self.crossfade_ramp = None;
         self.publish();
+        self.fade_player();
     }
 
-    /// Drops any crossfading-outgoing player/ramp state. Called on
-    /// explicit transport exits (stop/next/previous/meta track change);
-    /// the crossfade trigger path deliberately does NOT call this.
+    /// Drops any crossfading-outgoing player/ramp state, without a fade.
     fn cancel_crossfade(&mut self) {
         self.ending_player = None;
         self.crossfade_pending = None;
         self.crossfade_ramp = None;
     }
 
-    /// ffmpeg decoder for loudnorm/pitch, when enabled. Falls back to
-    /// `None` (caller uses the Symphonia decoder) when ffmpeg is not
-    /// installed or fails to start on this file.
-    fn ffmpeg_decoder_for(&self, path: &std::path::Path, duration_ms: u64) -> Option<FfmpegDecoder> {
-        let dsp = self.eq.dsp_settings();
-        if !dsp.needs_ffmpeg() {
-            return None;
-        }
-        FfmpegDecoder::file(path, duration_ms, dsp.loudnorm_target, dsp.pitch_semitones).ok()
+    /// The loudness target, which is applied while decoding.
+    fn loudness(&self) -> Option<f32> {
+        self.eq.dsp_settings().loudnorm_target
     }
 
-    /// Plays a track from a local file path: ffmpeg decode when
-    /// loudnorm/pitch is on, Symphonia otherwise. Either way the audio
-    /// reaches the same EQ chain in the output callback.
-    fn play_file_source(&mut self, track: Track, path: std::path::PathBuf, format: u32) {
-        if let Some(dec) = self.ffmpeg_decoder_for(&path, track.duration_ms) {
-            self.play_stream(track, format, dec);
+    /// A song that is on this device: its file, format label, and whether it
+    /// comes from YouTube instead of Spotify. Nothing is looked up online.
+    fn on_disk(&self, track: &Track) -> Option<(std::path::PathBuf, u32, bool)> {
+        let uri = &track.uri;
+        if track.narration.is_some() || moodify_bridge::stream_url_for(track).is_some() {
+            return None;
+        }
+        if moodify_spotify::local_files::is_local_uri(uri) {
+            return Some((moodify_spotify::local_files::path_for_uri(uri)?, 100, false));
+        }
+        if moodify_bridge::is_moodify_uri(uri) {
+            return Some((moodify_bridge::file_on_disk(track)?, 102, false));
+        }
+        if let Some((format, _)) = self.cache.open(uri) {
+            return Some((self.cache.path_for_uri(uri)?, format, false));
+        }
+        // From YouTube only if Spotify was just asked and couldn't deliver it.
+        if !self.refused.lock().is_ok_and(|g| g.contains(uri)) {
+            return None;
+        }
+        let song = moodify_bridge::youtube_version(track)?;
+        Some((moodify_bridge::file_on_disk(&song)?, 103, true))
+    }
+
+    /// Opens the next song shortly before this one ends and hands it to the
+    /// output, which then plays both as if they were one. A song that still
+    /// has to be fetched starts the usual way instead. `left` is the rest of
+    /// this song in ms.
+    fn follow_on(&mut self, left: u64) {
+        let loudness = self.loudness();
+        let next = (left <= FOLLOW_MS
+            && !self.stop_after
+            && self.queue.auto_advance
+            && self.queue.repeat != RepeatMode::Track
+            && self.eq.dsp_settings().crossfade_ms == 0
+            && self.crossfade_ramp.is_none()
+            && loudness == self.opened_loudness)
+            .then(|| self.queue.following())
+            .flatten();
+        let Some(player) = self.player.as_ref() else {
+            return;
+        };
+        let still = |f: &Following| {
+            f.loudness == loudness && next.as_ref().is_some_and(|t| t.uri == f.track.uri)
+        };
+        if self.following.as_ref().is_some_and(|f| !still(f)) {
+            // The queue or a setting changed.
+            player.stay();
+            self.following = None;
+        }
+        if let Some(f) = self.following.as_mut() {
+            let opened = match f.opening.as_ref().map(|rx| rx.try_recv()) {
+                None | Some(Err(TryRecvError::Empty)) => return,
+                Some(Ok(decoder)) => decoder,
+                Some(Err(TryRecvError::Disconnected)) => None,
+            };
+            f.opening = None;
+            if let Some(decoder) = opened {
+                f.label = Self::audio_format_label(f.format, decoder.pkt_rate());
+                f.audio_ms = decoder.pkt_duration_ms();
+                if player.follow_with(decoder, f.track.duration_ms) {
+                    return;
+                }
+            }
+            self.follow_skip = self.following.take().map(|f| f.track.uri);
             return;
         }
-        match StreamDecoder::file(&path) {
+        let Some(track) = next.filter(|t| self.follow_skip.as_ref() != Some(&t.uri)) else {
+            return;
+        };
+        if self.follow_tried.is_some_and(|at| at.elapsed() < Duration::from_millis(500)) {
+            return;
+        }
+        self.follow_tried = Some(Instant::now());
+        let Some((path, format, from_youtube)) = self.on_disk(&track) else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let duration_ms = track.duration_ms;
+        std::thread::spawn(move || {
+            let _ = tx.send(open_file(&path, duration_ms, loudness).ok());
+        });
+        self.following = Some(Following {
+            track,
+            format,
+            from_youtube,
+            loudness,
+            opening: Some(rx),
+            label: String::new(),
+            audio_ms: 0,
+        });
+    }
+
+    /// The output has gone on to the song from [`Self::follow_on`]: the same
+    /// bookkeeping as for a song that ends and one that starts. Returns its
+    /// length, or `None` if another song has to be started after all.
+    fn followed(&mut self, pos: u64) -> Option<u64> {
+        let heard = self.following.take();
+        let next = self.queue.next_track(true);
+        self.sync_queue_state();
+        self.state.finished_serial = self.state.finished_serial.wrapping_add(1);
+        let (track, f) = match (next, heard) {
+            (Some(track), Some(f)) if track.uri == f.track.uri => (track, f),
+            (next, _) => {
+                // The queue changed in the last moment.
+                self.state.playing = false;
+                self.publish();
+                self.pending = next;
+                self.pending_auto = true;
+                return None;
+            }
+        };
+        self.auto_skips = 0;
+        self.opened_loudness = f.loudness;
+        self.follow_skip = None;
+        self.audio_ms = f.audio_ms;
+        let duration_ms = match (track.duration_ms, self.player.as_ref()) {
+            (0, Some(player)) => player.total_ms(),
+            (ms, _) => ms,
+        };
+        self.state.now_playing = Some(track);
+        self.state.from_youtube = f.from_youtube;
+        self.state.format_label = f.label;
+        self.state.position_ms = pos.min(duration_ms);
+        self.state.duration_ms = duration_ms;
+        self.state.error = None;
+        self.publish();
+        Some(duration_ms)
+    }
+
+    /// Plays a track from a local file path. Either decoder reaches the same
+    /// EQ chain in the output callback.
+    fn play_file_source(&mut self, track: Track, path: std::path::PathBuf, format: u32) {
+        match open_file(&path, track.duration_ms, self.loudness()) {
             Ok(audio) => self.play_stream(track, format, audio),
             Err(e) => self.fail(format!("Decode error: {e}")),
+        }
+    }
+
+    /// Seeks in the song that is playing. The output forgets the next one, so
+    /// it is prepared again when its time comes.
+    fn seek_player(&mut self, ms: u64) {
+        self.following = None;
+        if let Some(player) = self.player.as_ref() {
+            let _ = player.seek_ms(ms);
         }
     }
 
@@ -1342,12 +1624,10 @@ impl Engine {
             if moodify_bridge::is_moodify_uri(&track.uri) {
                 if let Some(url) = moodify_bridge::stream_url_for(&track) {
                     // Live radio: no local file exists — decode the stream
-                    // URL through ffmpeg (loudnorm/pitch apply as usual).
+                    // URL through ffmpeg (loudnorm applies as usual).
                     self.state.format_label = "Streaming live radio…".into();
                     self.publish();
-                    let dsp = self.eq.dsp_settings();
-                    let opened =
-                        FfmpegDecoder::url(&url, track.duration_ms, dsp.loudnorm_target, dsp.pitch_semitones);
+                    let opened = FfmpegDecoder::url(&url, track.duration_ms, self.loudness());
                     if self.drain_during_load() {
                         if self.take_loaded_pending(&mut track, &mut auto) {
                             continue 'load;
@@ -1355,7 +1635,7 @@ impl Engine {
                         return;
                     }
                     match opened {
-                        Ok(dec) => self.play_stream(track, 102, dec),
+                        Ok(dec) => self.play_stream(track, 102, Box::new(dec)),
                         Err(e) => {
                             if auto
                                 && self.queue.auto_advance
@@ -1430,11 +1710,35 @@ impl Engine {
             let (format, decoded) = match fetched {
                 Ok(v) => v,
                 Err(e) => {
-                    // A license-restricted track must not halt auto-advance:
+                    let mut message = format!("Playback error: {e}");
+                    // Not connected, or Spotify can't deliver this song: play
+                    // it from YouTube.
+                    let song = moodify_bridge::youtube_version(&track);
+                    let tried = song.is_some();
+                    if let Some(song) = song {
+                        self.state.format_label = "Finding it on YouTube…".into();
+                        self.publish();
+                        let found = moodify_bridge::resolve_to_path(&song);
+                        if self.drain_during_load() {
+                            if self.take_loaded_pending(&mut track, &mut auto) {
+                                continue 'load;
+                            }
+                            return;
+                        }
+                        match found {
+                            Ok(path) => {
+                                self.state.from_youtube = true;
+                                self.play_file_source(track, path, 103);
+                                return;
+                            }
+                            Err(y) => message = format!("Spotify: {e}. {y}"),
+                        }
+                    }
+                    // A song that can't be played must not halt auto-advance:
                     // skip it and try the following queue/autoplay entry.
                     if auto
                         && self.queue.auto_advance
-                        && license_restricted(&e)
+                        && (tried || license_restricted(&e))
                         && self.auto_skips < MAX_AUTO_SKIPS
                     {
                         if let Some(next) = self.queue.next_track(true) {
@@ -1444,29 +1748,22 @@ impl Engine {
                             continue 'load;
                         }
                     }
-                    self.fail(format!("Playback error: {e}"));
+                    self.fail(message);
                     return;
                 }
             };
             match decoded {
                 Ok(audio) => {
-                    // Loudnorm/pitch: re-decode from the decrypted cache
-                    // file through ffmpeg when enabled (falls back to the
-                    // Symphonia decoder above when ffmpeg is unavailable).
-                    // The fetched bytes were just written to that cache
-                    // file by fetch_decrypted_ogg_cached.
-                    let via_ffmpeg = self
-                        .cache
-                        .path_for_uri(&track.uri)
-                        .and_then(|p| self.ffmpeg_decoder_for(&p, track.duration_ms))
-                        .map(|dec| {
-                            self.play_stream(track.clone(), format, dec);
-                            true
-                        })
-                        .unwrap_or(false);
-                    if !via_ffmpeg {
-                        self.play_stream(track, format, audio);
-                    }
+                    // Loudnorm decodes the cache file instead, where the
+                    // song has just been written.
+                    let file = match self.loudness() {
+                        Some(_) => self.cache.path_for_uri(&track.uri),
+                        None => None,
+                    };
+                    let audio = file
+                        .and_then(|p| open_file(&p, track.duration_ms, self.loudness()).ok())
+                        .unwrap_or_else(|| Box::new(audio));
+                    self.play_stream(track, format, audio);
                 }
                 Err(e) => self.fail(format!("Decode error: {e}")),
             }
@@ -1484,6 +1781,7 @@ impl Engine {
             100 => "Local file",
             101 => "Spotify DJ",
             102 => "Moodify",
+            103 => "YouTube",
             _ => "Audio",
         };
         if sample_rate > 0 {
@@ -1493,13 +1791,9 @@ impl Engine {
         }
     }
 
-    fn play_stream<D: PacketDecoder + Send + 'static>(
-        &mut self,
-        track: Track,
-        format: u32,
-        audio: D,
-    ) {
+    fn play_stream(&mut self, track: Track, format: u32, audio: Box<dyn PacketDecoder>) {
         let sample_rate = audio.pkt_rate();
+        self.audio_ms = audio.pkt_duration_ms();
         // A crossfading-in incoming track starts silent; run_active
         // ramps it (and the outgoing track) over the crossfade window.
         let initial_volume = if self.crossfade_pending.is_some() || self.crossfade_ramp.is_some() {
@@ -1507,7 +1801,7 @@ impl Engine {
         } else {
             self.state.volume
         };
-        let output = AudioOutput::play_decoder_typed(
+        let output = AudioOutput::play_decoder(
             audio,
             track.duration_ms,
             self.output.as_deref(),
@@ -1546,15 +1840,23 @@ impl Engine {
         }
         if let Some(ms) = self.pending_seek.take() {
             let target = ms.min(duration_ms);
-            let _ = player.seek_ms(target);
+            // Seeking live radio would only connect to it a second time.
+            if target > 0 {
+                let _ = player.seek_ms(target);
+            }
             self.state.position_ms = target;
         }
         self.publish();
         self.player = Some(player);
         // Activate a requested crossfade now that the incoming track is
         // actually sounding (load time doesn't eat the fade window).
+        // If loading did take a while, what is left of the other song decides.
         if let Some((dur_ms, base)) = self.crossfade_pending.take() {
-            self.crossfade_ramp = Some((Instant::now(), dur_ms.max(1), base));
+            let left = self
+                .ending_player
+                .as_ref()
+                .map_or(0, |p| self.ending_at.saturating_sub(p.position_ms()));
+            self.crossfade_ramp = Some((Instant::now(), dur_ms.min(left).max(200), base));
         }
         self.run_active(duration_ms);
     }
@@ -1562,6 +1864,11 @@ impl Engine {
     fn begin_track(&mut self, track: Track) -> Track {
         self.dj_levels.clear();
         self.state.dj_level = 0.;
+        self.opened_loudness = self.loudness();
+        self.following = None;
+        self.follow_skip = None;
+        self.audio_ms = 0;
+        self.state.from_youtube = false;
         self.state.now_playing = Some(track.clone());
         self.state.audio_loading = true;
         self.state.playing = false;
@@ -1652,6 +1959,7 @@ impl Engine {
                     self.state.paused = true;
                     self.state.audio_loading = false;
                     self.state.position_ms = self.pending_seek.unwrap_or_default();
+                    self.fade_player();
                     interrupted = true;
                 }
                 PlayerCommand::Stop => {
@@ -1663,6 +1971,7 @@ impl Engine {
                     self.state.paused = false;
                     self.stop_requested = true;
                     self.publish();
+                    self.fade_player();
                     interrupted = true;
                 }
                 PlayerCommand::SeekMs(ms) => {
@@ -1687,6 +1996,17 @@ impl Engine {
         }
         match cmd {
             PlayerCommand::Prefetch(uri) => self.prefetch_uri(&uri),
+            #[cfg(test)]
+            PlayerCommand::LoseDevice => {
+                if let Some(player) = self.player.as_ref() {
+                    player.lose()
+                }
+            }
+            #[cfg(test)]
+            PlayerCommand::DeviceRests(answer) => {
+                let _ = answer.send(self.player.as_ref().is_some_and(|p| p.is_resting()));
+            }
+            PlayerCommand::StopAfterTrack(stop) => self.stop_after = stop,
             PlayerCommand::SkipDjSpeech(skip) => {
                 self.queue.skip_dj_speech = skip;
                 self.sync_queue_state();
@@ -1903,17 +2223,22 @@ impl Engine {
         self.start_output(output, track.duration_ms, format, audio.sample_rate);
     }
 
-    fn run_active(&mut self, duration_ms: u64) {
+    fn run_active(&mut self, mut duration_ms: u64) {
+        let opened = Instant::now();
+        let mut songs = 0;
         let mut warmed = false;
         let mut crossfade_tried = false;
+        let mut loudness_change: Option<(Instant, Option<f32>)> = None;
+        let mut paused_at: Option<Instant> = None;
+        // The command that ended the wait of a paused player.
+        let mut early = None;
         loop {
             // Drain pending commands.
             loop {
-                let cmd = match self.rx.try_recv() {
+                let cmd = match early.take().map_or_else(|| self.rx.try_recv(), Ok) {
                     Ok(cmd) => cmd,
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        self.cancel_crossfade();
                         self.fade_player();
                         return;
                     }
@@ -1960,9 +2285,7 @@ impl Engine {
                     }
                     PlayerCommand::SeekMs(ms) => {
                         let target = ms.min(duration_ms);
-                        if let Some(player) = self.player.as_ref() {
-                            let _ = player.seek_ms(target);
-                        }
+                        self.seek_player(target);
                         self.state.position_ms = target;
                         self.publish();
                     }
@@ -1975,7 +2298,6 @@ impl Engine {
                         self.state.position_ms = 0;
                         self.state.format_label.clear();
                         self.publish();
-                        self.cancel_crossfade();
                         self.fade_player();
                         return;
                     }
@@ -1986,7 +2308,6 @@ impl Engine {
                             self.pending_seek = None;
                             self.auto_skips = 0;
                             self.pending_auto = false;
-                            self.cancel_crossfade();
                             self.fade_player();
                             return;
                         } else if self.next_from_autoplay() {
@@ -2000,9 +2321,7 @@ impl Engine {
                             .map(|p| p.position_ms())
                             .unwrap_or(0);
                         if pos > 3000 {
-                            if let Some(player) = self.player.as_ref() {
-                                let _ = player.seek_ms(0);
-                            }
+                            self.seek_player(0);
                             self.state.position_ms = 0;
                             self.publish();
                         } else if let Some(t) = self.queue.previous_track() {
@@ -2011,13 +2330,10 @@ impl Engine {
                             self.pending_seek = None;
                             self.auto_skips = 0;
                             self.pending_auto = false;
-                            self.cancel_crossfade();
                             self.fade_player();
                             return;
                         } else {
-                            if let Some(player) = self.player.as_ref() {
-                                let _ = player.seek_ms(0);
-                            }
+                            self.seek_player(0);
                             self.state.position_ms = 0;
                             self.publish();
                         }
@@ -2025,7 +2341,6 @@ impl Engine {
                     other => {
                         let changes_track = self.apply_meta_command(other);
                         if changes_track {
-                            self.cancel_crossfade();
                             self.fade_player();
                             return;
                         }
@@ -2033,22 +2348,22 @@ impl Engine {
                 }
             }
             if self.stop_requested || self.pending.is_some() {
-                self.cancel_crossfade();
                 self.fade_player();
                 return;
             }
             // Crossfade ramps: incoming fades in from silence, the kept
             // outgoing player fades to zero and is dropped at f = 1.
-            // Both are plain `cpal` streams the OS mixes; the EQ chain
-            // inside each is untouched (volumes are pre-EQ atomics).
+            // Both are plain `cpal` streams the OS mixes. Two different songs
+            // add up by power, so quarter sine curves keep the level even
+            // where straight lines would dip in the middle.
             if let Some((started, dur_ms, base)) = self.crossfade_ramp {
                 let f = (started.elapsed().as_millis() as u64).min(dur_ms) as f32
                     / dur_ms.max(1) as f32;
                 if let Some(player) = self.player.as_ref() {
-                    player.set_volume(base * f);
+                    player.set_volume(base * (f * std::f32::consts::FRAC_PI_2).sin());
                 }
                 if let Some(out) = self.ending_player.as_ref() {
-                    out.set_volume(base * (1. - f));
+                    out.set_volume(base * (f * std::f32::consts::FRAC_PI_2).cos());
                 }
                 if f >= 1. {
                     self.ending_player = None;
@@ -2057,12 +2372,63 @@ impl Engine {
             }
             self.absorb_autoplay();
             self.maybe_prefetch_autoplay();
-            let (pos, finished) = {
+            let (song, pos, finished, lost) = {
                 let Some(p) = self.player.as_ref() else {
                     return;
                 };
-                (p.position_ms(), p.is_finished())
+                let (song, pos) = p.now();
+                (song, pos, p.is_finished(), p.is_lost())
             };
+            if song != songs {
+                songs = song;
+                let Some(ms) = self.followed(pos) else {
+                    self.fade_player();
+                    return;
+                };
+                duration_ms = ms;
+                warmed = false;
+                crossfade_tried = false;
+                loudness_change = None;
+                continue;
+            }
+            // Unplugged, or the system uses another output now: carry on there.
+            if lost && !finished && self.state.playing {
+                self.cancel_crossfade();
+                self.player = None;
+                self.pending_seek = Some(pos);
+                self.pending_auto = false;
+                self.losses = if opened.elapsed() < Duration::from_secs(2) {
+                    self.losses + 1
+                } else {
+                    0
+                };
+                if self.losses > 4 {
+                    // Pressing play tries again.
+                    self.losses = 0;
+                    self.state.position_ms = pos;
+                    self.fail("Audio output error: the device keeps failing".into());
+                } else {
+                    self.pending = self.state.now_playing.clone();
+                }
+                return;
+            }
+            // The audio can be a little shorter than the track's details say.
+            // Live radio has no end.
+            let end = match (self.audio_ms, duration_ms) {
+                (0, ms) | (ms, 0) => ms,
+                (audio, details) => audio.min(details),
+            };
+            // Wait out rapid skips, then warm the next track early enough to
+            // cover slower links (especially Linux/WSL) before this one ends.
+            if !warmed && !finished && self.state.playing && self.queue.auto_advance
+                && self.queue.repeat != RepeatMode::Track
+                && (pos >= 1500 || duration_ms.saturating_sub(pos) <= 12000) {
+                warmed = true;
+                self.prefetch_next();
+            }
+            if !finished && self.state.playing && end > 0 {
+                self.follow_on(end.saturating_sub(pos));
+            }
             // Crossfade trigger: start the next track early so the two
             // overlap for the configured window. The current player is
             // kept alive as `ending_player` (NOT fade_player()'d) and
@@ -2071,14 +2437,15 @@ impl Engine {
                 && !crossfade_tried
                 && self.crossfade_ramp.is_none()
                 && self.ending_player.is_none()
+                && !self.stop_after
                 && self.queue.auto_advance
                 && self.queue.repeat != RepeatMode::Track
                 && self.state.playing
             {
                 let cf_ms = self.eq.dsp_settings().crossfade_ms as u64;
                 if cf_ms > 0
-                    && duration_ms > cf_ms + 1000
-                    && pos >= duration_ms.saturating_sub(cf_ms)
+                    && end > cf_ms + 1000
+                    && pos >= end.saturating_sub(cf_ms)
                 {
                     crossfade_tried = true;
                     if let Some(t) = self.queue.next_track(true) {
@@ -2087,10 +2454,31 @@ impl Engine {
                         self.pending_auto = true;
                         self.pending_seek = None;
                         self.crossfade_pending = Some((cf_ms, self.state.volume));
+                        self.ending_at = end;
                         self.ending_player = self.player.take();
                         self.publish();
                         return;
                     }
+                }
+            }
+            // Loudness changed: reopen this track where it is, once the slider
+            // has rested. A paused track waits until it is resumed.
+            let loudness = self.loudness();
+            if loudness == self.opened_loudness {
+                loudness_change = None;
+            } else if loudness_change.is_none_or(|(_, seen)| seen != loudness) {
+                loudness_change = Some((Instant::now(), loudness));
+            } else if !finished
+                && self.state.playing
+                && self.crossfade_ramp.is_none()
+                && loudness_change.is_some_and(|(at, _)| at.elapsed() >= DSP_REST)
+            {
+                if let Some(track) = self.state.now_playing.clone().filter(|t| t.narration.is_none()) {
+                    self.pending = Some(track);
+                    self.pending_seek = Some(pos);
+                    self.pending_auto = false;
+                    self.fade_player();
+                    return;
                 }
             }
             let Some(player) = self.player.as_ref() else {
@@ -2099,6 +2487,25 @@ impl Engine {
             if finished {
                 if let Some(error) = player.stream_error() {
                     self.fail(format!("Decode error: {error}"));
+                    return;
+                }
+                if std::mem::take(&mut self.stop_after) {
+                    let next = (self.queue.auto_advance && self.queue.repeat != RepeatMode::Track)
+                        .then(|| self.queue.next_track(true))
+                        .flatten();
+                    if let Some(next) = next {
+                        self.sync_queue_state();
+                        self.state.duration_ms = next.duration_ms;
+                        self.state.now_playing = Some(next);
+                        self.state.from_youtube = false;
+                        self.state.format_label.clear();
+                    }
+                    self.state.playing = false;
+                    self.state.paused = true;
+                    self.state.position_ms = 0;
+                    self.state.finished_serial = self.state.finished_serial.wrapping_add(1);
+                    self.publish();
+                    self.player = None;
                     return;
                 }
                 // Repeat-one restarts in place.
@@ -2167,18 +2574,20 @@ impl Engine {
                 self.state.dj_level = self.dj_levels.get((pos / 25) as usize).copied().unwrap_or_default();
             }
             self.state.duration_ms = duration_ms;
-            // Wait out rapid skips, then warm the next track early enough to
-            // cover slower links (especially Linux/WSL) before this one ends.
-            if !warmed && self.state.playing && self.queue.auto_advance
-                && self.queue.repeat != RepeatMode::Track
-                && (pos >= 1500 || duration_ms.saturating_sub(pos) <= 12000) {
-                warmed = true;
-                self.prefetch_next();
-            }
             if changed {
                 self.publish();
             }
-            std::thread::sleep(Duration::from_millis(25));
+            if self.state.paused && !self.state.playing {
+                if paused_at.get_or_insert_with(Instant::now).elapsed() >= DEVICE_REST {
+                    for player in self.player.iter().chain(&self.ending_player) {
+                        player.rest();
+                    }
+                }
+                early = self.rx.recv_timeout(PAUSED_LOOK).ok();
+            } else {
+                paused_at = None;
+                std::thread::sleep(Duration::from_millis(25));
+            }
         }
     }
 
@@ -2264,6 +2673,425 @@ mod tests {
             name: artist.into(),
         }];
         t
+    }
+
+    #[test]
+    fn the_app_hears_of_the_next_change_once() {
+        let shared = Arc::new(Shared::default());
+        let player = Player { eq: Arc::default(), tx: mpsc::channel().0, shared: shared.clone() };
+        let (tx, calls) = mpsc::channel();
+        let ask = |seen: &Arc<PlayerState>, name: &'static str| {
+            let tx = tx.clone();
+            player.on_change(seen, move || tx.send(name).unwrap())
+        };
+        let first = player.snapshot();
+        // Asked twice, only the last one is called, and only once.
+        assert!(ask(&first, "first") && ask(&first, "second"));
+        assert!(calls.try_recv().is_err());
+        shared.set(PlayerState { position_ms: 25, ..Default::default() });
+        shared.set(PlayerState { position_ms: 50, ..Default::default() });
+        assert_eq!(calls.try_iter().collect::<Vec<_>>(), ["second"]);
+        // What was seen is old already: ask for a frame at once instead.
+        assert!(!ask(&first, "late"));
+        shared.set(PlayerState::default());
+        assert!(calls.try_recv().is_err());
+    }
+
+    /// Waits until the player's state is as asked for, without any error.
+    fn wait(player: &Player, what: &str, ok: &dyn Fn(&PlayerState) -> bool) -> Arc<PlayerState> {
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            let s = player.snapshot();
+            assert!(s.error.is_none(), "{what}: {:?}", s.error);
+            if ok(&s) {
+                return s;
+            }
+            assert!(Instant::now() < end, "{what}: {} at {}", s.format_label, s.position_ms);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn is(s: &PlayerState, t: &Track) -> bool {
+        s.now_playing.as_ref().is_some_and(|n| n.uri == t.uri)
+    }
+
+    /// Watches the end of a song until the next one has played for a while:
+    /// nothing may stop, load or hang in between.
+    fn follows(player: &Player, what: &str, next: &Track) -> Arc<PlayerState> {
+        let serial = player.snapshot().finished_serial;
+        let end = Instant::now() + Duration::from_secs(15);
+        let (mut last, mut waited) = ((0, 0, Instant::now()), 0);
+        loop {
+            let s = player.snapshot();
+            assert!(s.error.is_none(), "{what}: {:?}", s.error);
+            assert!(s.playing && !s.audio_loading, "{what}: stopped at {}", s.position_ms);
+            let song = s.finished_serial - serial;
+            if (song, s.position_ms) != (last.0, last.1) {
+                waited = waited.max(last.2.elapsed().as_millis());
+                last = (song, s.position_ms, Instant::now());
+            }
+            if song == 1 && s.position_ms > 700 {
+                assert!(is(&s, next), "{what}: {:?}", s.now_playing);
+                assert_eq!(s.duration_ms, next.duration_ms);
+                assert!(waited < 90, "{what}: nothing happened for {waited} ms");
+                return s;
+            }
+            assert!(song < 2 && Instant::now() < end, "{what}: {song} {}", s.position_ms);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    /// An empty data folder for one live test. They take turns, because they
+    /// share these variables and the sound device.
+    fn scratch(name: &str) -> (std::sync::MutexGuard<'static, ()>, std::path::PathBuf) {
+        static TURN: Mutex<()> = Mutex::new(());
+        let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("moodify-live-{name}-{}", std::process::id()));
+        for var in ["APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "HOME"] {
+            std::env::set_var(var, &dir);
+        }
+        (turn, dir)
+    }
+
+    /// Songs from Spotify's cache through the whole player, silently: without
+    /// a gap, with loudness correction, and across a crossfade. MOODIFY_SONGS
+    /// lists at least three, separated like PATH; copies of them are played.
+    #[test]
+    #[ignore = "needs an audio device, ffmpeg and cached songs in MOODIFY_SONGS"]
+    fn live_cached_songs() {
+        let (_turn, dir) = scratch("songs");
+        let cache = AudioCache::new(dir.join("songs"), u64::MAX);
+        let files = std::env::var_os("MOODIFY_SONGS").unwrap();
+        let songs: Vec<Track> = std::env::split_paths(&files)
+            .take(3)
+            .enumerate()
+            .map(|(i, path)| {
+                let format = std::fs::read_to_string(path.with_extension("fmt")).unwrap();
+                let uri = format!("spotify:track:{i:022}");
+                cache.put(&uri, format.trim().parse().unwrap(), &std::fs::read(&path).unwrap()).unwrap();
+                let song = StreamDecoder::cached(std::fs::File::open(&path).unwrap()).unwrap();
+                // A song that follows is opened by its path, and has to be
+                // the same song at the same place then.
+                let copy = cache.path_for_uri(&uri).unwrap();
+                let mut direct = song;
+                let mut by_path = open_file(&copy, 0, None).unwrap();
+                assert!(direct.pkt_duration_ms() > 60_000, "{path:?}");
+                assert_eq!(by_path.pkt_duration_ms(), direct.pkt_duration_ms(), "{path:?}");
+                for at in [0, 30, 7] {
+                    let frame = at * direct.pkt_rate() as u64;
+                    direct.pkt_seek(frame).unwrap();
+                    by_path.pkt_seek(frame).unwrap();
+                    assert_eq!(by_path.pkt_samples(), direct.pkt_samples(), "{path:?} at {at} s");
+                }
+                Track { uri, duration_ms: direct.pkt_duration_ms(), ..track("song") }
+            })
+            .collect();
+        let [first, second, third] = &songs[..] else { panic!("three songs") };
+        let player = Player::spawn_with(AuthSession::guest(), cache);
+        player.set_volume(0.);
+        player.play_context("Mix".into(), String::new(), songs.clone(), 0);
+        wait(&player, "start", &|s| s.playing && s.position_ms > 300);
+        player.seek_ms(first.duration_ms - 2500);
+        wait(&player, "first seek", &|s| s.position_ms > first.duration_ms - 2500);
+        let s = follows(&player, "the second song", second);
+        assert!(!s.from_youtube && !s.format_label.is_empty(), "{}", s.format_label);
+        // With pitch and loudness, from the start of a song.
+        player.set_dsp(Some(-14.), 2., 0);
+        player.play_context("Mix".into(), String::new(), songs.clone(), 1);
+        wait(&player, "loudness", &|s| is(s, second) && s.playing && s.format_label.contains("48") && s.position_ms > 300);
+        player.seek_ms(second.duration_ms - 3500);
+        wait(&player, "second seek", &|s| s.position_ms > second.duration_ms - 3500);
+        follows(&player, "the third song", third);
+        // Five seconds of crossfade, as many people use it.
+        player.set_dsp(None, 0., 5000);
+        player.play_context("Mix".into(), String::new(), songs.clone(), 0);
+        wait(&player, "crossfade", &|s| is(s, first) && s.playing && s.position_ms > 300);
+        player.seek_ms(first.duration_ms - 6500);
+        wait(&player, "third seek", &|s| s.position_ms > first.duration_ms - 6500);
+        let mut last = 0;
+        wait(&player, "the crossfade", &|s| !is(s, first) || s.position_ms > first.duration_ms - 5030);
+        loop {
+            let s = player.snapshot();
+            if !is(&s, first) {
+                break;
+            }
+            last = s.position_ms;
+            assert!(last < first.duration_ms - 4500, "no crossfade at {last}");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert!(last > first.duration_ms - 5100, "too early at {last}");
+        wait(&player, "after the crossfade", &|s| is(s, second) && s.playing && s.position_ms > 5300);
+        player.stop();
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Plays a prepared YouTube cache file through the real engine, silently.
+    /// Pitch must change without touching playback; loudness reopens the song
+    /// in place, also when it is changed while paused.
+    #[test]
+    #[ignore = "needs an audio device and ffmpeg; uses scratch data folders"]
+    fn live_youtube_fallback_and_pitch() {
+        let (_turn, dir) = scratch("play");
+        let cache = moodify_audio::ytdlp::cache_dir();
+        assert!(cache.starts_with(&dir), "{cache:?}");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ok = std::process::Command::new(moodify_audio_engine::ffmpeg::find_ffmpeg().unwrap())
+            .args(["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=30", "-ac", "2"])
+            .arg(cache.join("dQw4w9WgXcQ.q4.m4a"))
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let id = "4uLU6hMCjMI75M1A2tKUQC";
+        let matches = moodify_audio::resolver::SpotifyMatcher::default_path();
+        assert!(matches.starts_with(&dir), "{matches:?}");
+        moodify_audio::resolver::SpotifyMatcher::new(matches).remember_match(
+            id,
+            &moodify_audio::resolver::SpotifyMatch {
+                video_id: "dQw4w9WgXcQ".into(),
+                title: "Test".into(),
+                duration_sec: 30,
+            },
+        );
+        let song = Track {
+            duration_ms: 30_000,
+            ..track(id)
+        };
+        let player = Player::spawn(AuthSession::guest());
+        player.set_volume(0.);
+        let wait = |what: &str, ok: &dyn Fn(&PlayerState) -> bool| wait(&player, what, ok);
+        player.play_track(song);
+        let s = wait("start", &|s| s.playing && s.position_ms > 1500);
+        assert!(s.format_label.starts_with("YouTube"), "{}", s.format_label);
+        assert!(s.format_label.contains("44.1"), "{}", s.format_label);
+        assert!(s.from_youtube);
+        player.set_dsp(None, 3., 0);
+        let started = (Instant::now(), player.snapshot().position_ms);
+        while started.0.elapsed() < Duration::from_millis(1500) {
+            let s = player.snapshot();
+            assert!(s.playing && !s.audio_loading && s.format_label.contains("44.1"), "{}", s.format_label);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let moved = player.snapshot().position_ms - started.1;
+        assert!((1350..1650).contains(&moved), "the song kept its speed: {moved}");
+        player.set_dsp(Some(-14.), 3., 0);
+        // ffmpeg delivers 48 kHz, so the label shows which decoder is in use.
+        let after = wait("loudness", &|s| s.playing && s.format_label.contains("48"));
+        assert!(after.position_ms >= 3000 && after.position_ms < 6500, "{}", after.position_ms);
+        wait("keeps playing", &|s| s.position_ms > after.position_ms + 1000);
+        player.toggle_pause();
+        let paused = wait("pause", &|s| s.paused);
+        player.set_dsp(None, 0., 0);
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(player.snapshot().paused, "a loudness change must not resume a paused song");
+        player.toggle_pause();
+        let back = wait("back to normal", &|s| s.playing && s.format_label.contains("44.1"));
+        assert!(back.position_ms + 200 >= paused.position_ms, "{} {}", back.position_ms, paused.position_ms);
+
+        // Songs that are on this device follow each other without loading.
+        // The second one is the Spotify song that comes from YouTube.
+        for (name, hz, rate) in [("aaaaaaaaaaa", 300, 44_100), ("bbbbbbbbbbb", 520, 48_000)] {
+            let ok = std::process::Command::new(moodify_audio_engine::ffmpeg::find_ffmpeg().unwrap())
+                .args(["-v", "error", "-f", "lavfi", "-i"])
+                .arg(format!("sine=frequency={hz}:sample_rate={rate}:duration=20"))
+                .args(["-ac", "2"])
+                .arg(cache.join(format!("{name}.q4.m4a")))
+                .status()
+                .unwrap();
+            assert!(ok.success());
+        }
+        let tube = |name: &str| Track {
+            uri: format!("moodify:yt:{name}"),
+            title: name.into(),
+            duration_ms: 20_000,
+            playable: true,
+            ..Default::default()
+        };
+        let first = tube("aaaaaaaaaaa");
+        let second = Track { duration_ms: 30_000, ..track(id) };
+        let third = tube("bbbbbbbbbbb");
+        let follows = |what: &str, next: &Track| follows(&player, what, next);
+        let songs = vec![first.clone(), second.clone(), third.clone()];
+        player.play_context("Mix".into(), String::new(), songs, 0);
+        wait("first song", &|s| is(s, &first) && s.playing && s.position_ms > 1800);
+        player.seek_ms(17_500);
+        wait("first seek", &|s| s.position_ms > 17_500);
+        let s = follows("to a Spotify song from YouTube", &second);
+        assert!(s.from_youtube && s.format_label.starts_with("YouTube · 44.1"), "{}", s.format_label);
+        assert_eq!(s.context_index, 1);
+        // The queue changes after the next song was prepared.
+        player.seek_ms(27_000);
+        wait("second seek", &|s| s.position_ms > 28_200);
+        player.play_next(first.clone());
+        follows("to a song queued late", &first);
+        player.seek_ms(17_500);
+        wait("third seek", &|s| s.position_ms > 17_500);
+        let s = follows("to another sample rate", &third);
+        assert!(!s.from_youtube && s.format_label.contains("48.0"), "{}", s.format_label);
+        assert_eq!(s.context_index, 2);
+        // The output is unplugged: the song goes on where it was.
+        let before = wait("before unplugging", &|s| s.position_ms > 2000);
+        player.send(PlayerCommand::LoseDevice);
+        std::thread::sleep(Duration::from_millis(60));
+        let s = wait("after unplugging", &|s| s.playing && !s.audio_loading);
+        assert!((before.position_ms..before.position_ms + 900).contains(&s.position_ms));
+        let later = wait("going on", &|s| s.position_ms > before.position_ms + 1200);
+        assert!(is(&later, &third) && later.finished_serial == before.finished_serial);
+        // The same while paused: only when it is resumed.
+        player.toggle_pause();
+        let paused = wait("second pause", &|s| s.paused);
+        player.send(PlayerCommand::LoseDevice);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(player.snapshot().paused);
+        player.toggle_pause();
+        let s = wait("resumed", &|s| s.playing && !s.audio_loading && s.position_ms > paused.position_ms + 300);
+        assert!(s.position_ms < paused.position_ms + 1500 && is(&s, &third));
+        // A paused song lets the device rest after a while, not at once.
+        // Seeking leaves it alone, and playing wakes it at that place.
+        let rests = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            player.send(PlayerCommand::DeviceRests(tx));
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        };
+        let long = DEVICE_REST + 2 * PAUSED_LOOK;
+        player.toggle_pause();
+        wait("long pause", &|s| s.paused);
+        assert!(!rests(), "it rested at once");
+        std::thread::sleep(long);
+        assert_eq!(rests(), cfg!(windows));
+        player.seek_ms(6000);
+        wait("seek while resting", &|s| s.paused && s.position_ms == 6000);
+        assert_eq!(rests(), cfg!(windows));
+        let pressed = Instant::now();
+        player.toggle_pause();
+        wait("waking", &|s| s.playing && s.position_ms > 6000);
+        assert!(pressed.elapsed() < Duration::from_millis(300), "{:?}", pressed.elapsed());
+        assert!(!rests());
+        let s = wait("awake", &|s| s.position_ms > 7000);
+        assert!(s.playing && is(&s, &third));
+        assert!(pressed.elapsed() > Duration::from_millis(900), "too fast");
+        // The device goes away while it rests.
+        player.toggle_pause();
+        std::thread::sleep(long);
+        assert_eq!(rests(), cfg!(windows));
+        let paused = player.snapshot();
+        player.send(PlayerCommand::LoseDevice);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(player.snapshot().paused);
+        player.toggle_pause();
+        let s = wait("another device", &|s| s.playing && !s.audio_loading && s.position_ms > paused.position_ms + 300);
+        assert!(s.position_ms < paused.position_ms + 1500 && is(&s, &third));
+        assert!(!rests());
+        // A device that keeps failing ends in a message, not in a loop.
+        // Pressing play goes on from there.
+        let before = player.snapshot();
+        let end = Instant::now() + Duration::from_secs(10);
+        while player.snapshot().error.is_none() {
+            assert!(Instant::now() < end, "reopened forever");
+            player.send(PlayerCommand::LoseDevice);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let failed = player.snapshot();
+        assert!(!failed.playing && is(&failed, &third));
+        assert!((before.position_ms..before.position_ms + 3000).contains(&failed.position_ms));
+        player.toggle_pause();
+        std::thread::sleep(Duration::from_millis(150));
+        let s = wait("after the failure", &|s| s.playing && !s.audio_loading && s.position_ms > failed.position_ms);
+        assert!(s.position_ms < failed.position_ms + 1500 && is(&s, &third));
+        // Crossfade: the next song starts early, and pressing Next in the
+        // middle of it goes on as usual.
+        player.set_dsp(None, 2., 3000);
+        player.play_context("Mix".into(), String::new(), vec![first.clone(), third.clone(), second.clone()], 0);
+        wait("crossfade on", &|s| is(s, &first) && s.playing && s.position_ms > 1800);
+        player.seek_ms(15_500);
+        wait("before the crossfade", &|s| s.position_ms > 15_500);
+        let mut last = 0;
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let s = player.snapshot();
+            assert!(s.error.is_none() && Instant::now() < end, "{:?} at {}", s.error, s.position_ms);
+            if is(&s, &third) {
+                break;
+            }
+            last = s.position_ms;
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert!((16_900..17_150).contains(&last), "the next song started at {last}");
+        wait("the crossfade is over", &|s| is(s, &third) && s.playing && s.position_ms > 3300);
+        player.seek_ms(16_800);
+        wait("the second crossfade", &|s| is(s, &second) && s.playing && s.position_ms > 900);
+        player.previous();
+        wait("back during a crossfade", &|s| is(s, &third) && s.playing && s.position_ms > 900);
+        // Asked to stop after a song, it does so at its very end, with the
+        // next one ready for when play is pressed.
+        player.send(PlayerCommand::StopAfterTrack(true));
+        player.play_context("Mix".into(), String::new(), vec![first.clone(), third.clone()], 0);
+        wait("the last song", &|s| is(s, &first) && s.playing && s.position_ms > 300);
+        player.seek_ms(18_500);
+        let serial = player.snapshot().finished_serial;
+        wait("its end", &|s| s.finished_serial == serial + 1);
+        std::thread::sleep(Duration::from_millis(300));
+        let s = player.snapshot();
+        assert!(s.paused && !s.playing && !s.audio_loading && is(&s, &third));
+        assert_eq!((s.position_ms, s.duration_ms, s.context_index), (0, 20_000, 1));
+        player.toggle_pause();
+        wait("the next morning", &|s| is(s, &third) && s.playing && s.position_ms > 300);
+        // Loudness correction does not bring the gaps back.
+        player.set_dsp(Some(-14.), 2., 0);
+        player.play_context("Mix".into(), String::new(), vec![first.clone(), third.clone()], 0);
+        wait("loudness on", &|s| is(s, &first) && s.playing && s.position_ms > 1800);
+        player.seek_ms(16_000);
+        wait("fourth seek", &|s| s.position_ms > 16_000);
+        follows("with loudness and pitch", &third);
+        player.stop();
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The song prepared to follow has to be the one the queue really goes to.
+    #[test]
+    fn following_is_what_next_track_picks() {
+        let mut seed = 99u64;
+        let mut random = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut known = 0;
+        for _ in 0..400 {
+            let mut q = QueueModel::new();
+            q.set_blocked_artists(vec!["spotify:artist:b".into()]);
+            let mut n = 0;
+            let mut any = |random: &mut dyn FnMut(usize) -> usize| {
+                n += 1;
+                let mut t = artist_track(&format!("t{n}"), ["a", "b", "c"][random(3)]);
+                t.playable = random(5) > 0;
+                t
+            };
+            let len = 1 + random(6);
+            let songs = (0..len).map(|_| any(&mut random)).collect();
+            q.set_context("Mix".into(), "spotify:playlist:1".into(), songs, random(len));
+            for _ in 0..30 {
+                match random(8) {
+                    0 => q.toggle_shuffle(),
+                    1 => drop(q.cycle_repeat()),
+                    2 => q.add_to_queue(any(&mut random)),
+                    3 => q.play_next(any(&mut random)),
+                    4 => drop(q.append_autoplay(vec![any(&mut random)])),
+                    5 => drop(q.previous_track()),
+                    _ => {
+                        let expected = q.following();
+                        let next = q.next_track(true);
+                        if let Some(expected) = expected {
+                            known += 1;
+                            assert_eq!(next.map(|t| t.uri), Some(expected.uri));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(known > 800, "{known}");
     }
 
     #[test]

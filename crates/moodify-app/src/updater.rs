@@ -15,6 +15,53 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASES_API: &str =
     "https://api.github.com/repos/Novencry/Moodify-Music-Streaming-plaform-Rust/releases/latest";
 const MAX_UPDATE_BYTES: u64 = 400 * 1024 * 1024;
+/// Helper programs that ship beside the app in every release package.
+pub(super) const TOOLS: [&str; 2] = if cfg!(windows) {
+    ["yt-dlp.exe", "ffmpeg.exe"]
+} else {
+    ["yt-dlp", "ffmpeg"]
+};
+
+fn staged_tool(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.update"))
+}
+
+/// Unpacks a bundled tool next to the app. A tool that can't be staged is
+/// skipped: the app update itself must not fail because of it.
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+fn stage_tool(dir: &Path, name: &str, entry: &mut impl Read) {
+    let stage = staged_tool(dir, name);
+    if fs::File::create(&stage)
+        .and_then(|mut out| std::io::copy(entry, &mut out))
+        .is_err()
+    {
+        let _ = fs::remove_file(&stage);
+    }
+}
+
+/// Swaps staged tools in; one that is still running keeps its old version.
+fn place_tools(dir: &Path) {
+    for name in TOOLS {
+        let stage = staged_tool(dir, name);
+        if !stage.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&stage, fs::Permissions::from_mode(0o755));
+        }
+        if fs::rename(&stage, dir.join(name)).is_err() {
+            let _ = fs::remove_file(&stage);
+        }
+    }
+}
+
+fn discard_tools(dir: &Path) {
+    for name in TOOLS {
+        let _ = fs::remove_file(staged_tool(dir, name));
+    }
+}
 
 #[derive(Clone, Debug, serde::Deserialize)]
 struct AssetJson {
@@ -219,6 +266,9 @@ impl Drop for StagedUpdate {
         match &self.install {
             StagedInstall::ReplaceExe { stage, .. } => {
                 let _ = fs::remove_file(stage);
+                if let Some(dir) = stage.parent() {
+                    discard_tools(dir);
+                }
             }
             StagedInstall::MacApp {
                 new_app,
@@ -328,7 +378,8 @@ fn finalize_update(_r: &UpdateRelease, part: &Path) -> Result<(PathBuf, PathBuf,
             .unwrap_or("Moodify.exe"),
         unique_suffix()
     ));
-    // The release asset is a zip containing Moodify.exe (+ README).
+    let dir = exe.parent().ok_or("invalid app location")?;
+    // The release asset is a zip containing Moodify.exe and its tools.
     let file = fs::File::open(part).map_err(|e| format!("open update archive: {e}"))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("open update archive: {e}"))?;
@@ -343,12 +394,14 @@ fn finalize_update(_r: &UpdateRelease, part: &Path) -> Result<(PathBuf, PathBuf,
             std::io::copy(&mut entry, &mut out)
                 .map_err(|e| format!("extract update: {e}"))?;
             extracted = true;
-            break;
+        } else if let Some(tool) = TOOLS.into_iter().find(|t| *t == entry.name()) {
+            stage_tool(dir, tool, &mut entry);
         }
     }
     let _ = fs::remove_file(part);
     if !extracted {
         let _ = fs::remove_file(&stage);
+        discard_tools(dir);
         return Err("Update archive has no Moodify.exe".into());
     }
     Ok((stage, exe, false))
@@ -385,7 +438,7 @@ fn finalize_update(_r: &UpdateRelease, part: &Path) -> Result<(PathBuf, PathBuf,
         unique_suffix()
     ));
     // The release asset is a tar.gz containing the Moodify binary
-    // (in a Moodify-linux-x64/ folder) plus the README.
+    // (in a Moodify-linux-x64/ folder) and its tools.
     let extracted = (|| -> Result<(), String> {
         let file = fs::File::open(part).map_err(|e| format!("open update archive: {e}"))?;
         let gz = flate2::read::GzDecoder::new(file);
@@ -393,24 +446,35 @@ fn finalize_update(_r: &UpdateRelease, part: &Path) -> Result<(PathBuf, PathBuf,
         let entries = archive
             .entries()
             .map_err(|e| format!("read update archive: {e}"))?;
+        let mut found = false;
         for entry in entries {
             let mut entry = entry.map_err(|e| format!("read update archive: {e}"))?;
-            let is_binary = entry
+            let name = entry
                 .path()
                 .ok()
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .is_some_and(|n| n == "Moodify");
-            if is_binary {
+                .unwrap_or_default();
+            if name == "Moodify" {
                 let mut out =
                     fs::File::create(&stage).map_err(|e| format!("stage update: {e}"))?;
                 std::io::copy(&mut entry, &mut out)
                     .map_err(|e| format!("extract update: {e}"))?;
-                return Ok(());
+                found = true;
+            } else if let Some(tool) = TOOLS.into_iter().find(|t| *t == name) {
+                stage_tool(&parent, tool, &mut entry);
             }
         }
-        Err("Update archive has no Moodify binary".into())
+        if found {
+            Ok(())
+        } else {
+            Err("Update archive has no Moodify binary".into())
+        }
     })();
     let _ = fs::remove_file(part);
+    if extracted.is_err() {
+        let _ = fs::remove_file(&stage);
+        discard_tools(&parent);
+    }
     extracted?;
     let _ = fs::set_permissions(&stage, fs::Permissions::from_mode(0o755));
     Ok((stage, target, user_desktop))
@@ -582,7 +646,7 @@ fn write_user_desktop(exe: &Path) {
     }
     let exec = exe.to_string_lossy().replace('"', "\\\"");
     let text = format!(
-        "[Desktop Entry]\nType=Application\nName=Moodify\nComment=Independent Spotify client\nExec=\"{exec}\"\nIcon=moodify\nTerminal=false\nCategories=AudioVideo;Audio;Player;\n"
+        "[Desktop Entry]\nType=Application\nName=Moodify\nComment=Music player\nExec=\"{exec}\"\nIcon=moodify\nTerminal=false\nCategories=AudioVideo;Audio;Player;\n"
     );
     let _ = fs::write(dir.join("moodify.desktop"), text);
 }
@@ -633,6 +697,9 @@ impl StagedUpdate {
                         let _ = fs::rename(&backup, target);
                     }
                     return Err(format!("install update: {e}"));
+                }
+                if let Some(dir) = target.parent() {
+                    place_tools(dir);
                 }
                 if let Err(e) = std::process::Command::new(spawn)
                     .arg("--replace-instance")
@@ -1022,13 +1089,7 @@ impl Updater {
                     fraction,
                     paused,
                 );
-                let secondary = if downloading {
-                    "Cancel"
-                } else if ready {
-                    "Not Now"
-                } else {
-                    "Not Now"
-                };
+                let secondary = if downloading { "Cancel" } else { "Not Now" };
                 clicked_secondary =
                     update_secondary(ui, sub(full, 26., 188., full.width() - 52., 52.), secondary);
             });
@@ -1342,6 +1403,27 @@ mod tests {
         assert!(include_str!("../../../RELEASE_NOTES.md")
             .starts_with(&format!("# Moodify {CURRENT_VERSION}")));
         assert!((1..=3).contains(&highlights().count()));
+    }
+
+    #[test]
+    fn bundled_tools_are_replaced_with_the_app() {
+        let dir = std::env::temp_dir().join(format!("moodify-tools-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(TOOLS[0]), "old").unwrap();
+        for name in TOOLS {
+            stage_tool(&dir, name, &mut "new".as_bytes());
+        }
+        assert_eq!(fs::read(dir.join(TOOLS[0])).unwrap(), b"old");
+        place_tools(&dir);
+        for name in TOOLS {
+            assert_eq!(fs::read(dir.join(name)).unwrap(), b"new");
+        }
+        stage_tool(&dir, TOOLS[0], &mut "canceled".as_bytes());
+        discard_tools(&dir);
+        place_tools(&dir);
+        assert_eq!(fs::read(dir.join(TOOLS[0])).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), TOOLS.len());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

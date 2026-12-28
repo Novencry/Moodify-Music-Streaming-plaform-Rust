@@ -1,12 +1,26 @@
-# Moodify 
+# Moodify
 
 A native desktop music player (Rust, GPU-rendered Liquid Glass UI) that
 combines a full Spotify engine with Moodify's multi-source backend:
 YouTube, Radio Browser, Deezer, local files and Moodify's own library —
 no account required for most features.
 
-> Windows · Linux · macOS. Built with Rust 2021 on a vendored
+> Windows and Linux builds are published on the
+> [Releases page](https://github.com/Novencry/Moodify-Music-Streaming-plaform-Rust/releases);
+> macOS can be built from source. Written in Rust on a vendored
 > immediate-mode wgpu UI framework (`vendor/rust-glass` 0.4.0).
+
+## Install
+
+| System | Download |
+|---|---|
+| Windows x64 | `Moodify-Setup.exe` (installer) or `Moodify-windows-x64.zip` (portable) |
+| Debian / Ubuntu x64 | `moodify_<version>_amd64.deb`, then `sudo apt install ./moodify_*_amd64.deb` |
+| Other Linux x64 | `Moodify-linux-x64.tar.gz` |
+
+`yt-dlp` and `ffmpeg` are included. Check a download against
+`SHA256SUMS.txt` on the same release. The Windows files are not
+code-signed, so SmartScreen may warn on first launch.
 
 ## Features
 
@@ -44,20 +58,33 @@ Moodify library, Recents and Liked Songs from your local Moodify data.
   local play history / library when not.
 
 ### Listening features
-- Queue with shuffle/repeat, Play Next / Add to Queue, autoplay
-  continuations, gapless-style 120 ms fades — or real **crossfades**
-  (0–12 s, Settings → Equalizer → Crossfade).
-- **Downloads**: the download button on any album/playlist header
+- Queue with shuffle/repeat, Play Next / Add to Queue and autoplay
+  continuations. Songs that are already on this device follow each other
+  **without a gap**, or with a **crossfade** (up to 12 s, Settings →
+  Equalizer → Crossfade).
+- Unplugging headphones or switching the audio output moves the song to
+  the new output and carries on where it was.
+- **Downloads page**: YouTube songs download one at a time with
+  progress, cancel, retry and a plain reason when one fails. Use
+  “Download” in a song's menu, or the button below for a whole list.
+  Songs are saved with their cover art. YouTube sometimes refuses
+  requests for a while ("confirm you're not a bot"); retry later.
+- **Downloading lists**: the download button on any album/playlist header
   saves it for offline listening (Spotify tracks via the decrypted
   audio pipeline; Moodify tracks via the resolver). Everything saved
-  lands in the **Offline** tab (the renamed Local Files page).
+  lands in the **Downloads** and **Offline** pages. Spotify downloads
+  are listed once they finish, without live progress.
 - **Equalizer & DSP**: 6-band Basic / 12-band Pro EQ with presets,
   automatic preamp headroom, channel-linked limiter, spectrum view
-  and effects (Underwater, Lo-Fi, Telephone, Echo, Chorus, Reverb) —
-  plus Moodify's grafted extras around it: **loudnorm** (LUFS target)
-  and **pitch shift** decoded through ffmpeg, and the crossfade above.
-  Loudnorm/pitch take effect from the next track.
-- Lyrics (synced + karaoke), Canvas loops, artist pages, credits.
+  and effects (Underwater, Lo-Fi, Telephone, Echo, Chorus, Reverb).
+- **Pitch** (up to 6 semitones up or down) changes while the song plays
+  and keeps its speed. Double-click the slider to reset it.
+- **Loudnorm** brings songs to a similar loudness (LUFS target). A change
+  applies to the current song after a moment.
+- **Fullscreen player** (F11): artwork and controls beside large lyrics
+  that fill as they are sung. Space plays or pauses, the arrow keys
+  seek and change the volume, Esc closes it.
+- Lyrics (synced + karaoke) for songs from any source, Canvas loops, artist pages, credits.
 - 120 fps UI when open (Eco mode: 30 fps), GPU-rendered with a
   high-performance adapter preference on Windows.
 
@@ -75,10 +102,13 @@ Moodify library, Recents and Liked Songs from your local Moodify data.
 
 ## Requirements
 
+The published downloads already include these. When building from source,
+install them yourself:
+
 | Tool | Needed for |
 |---|---|
-| `yt-dlp` | YouTube search/playback. Discovered via `YTDLP_PATH`, Moodify's managed tools dir, then `PATH`. |
-| `ffmpeg` | Loudnorm/pitch DSP and live-radio/Deezer stream playback. Via `FFMPEG_PATH` / `MOODIFY_FFMPEG`, then `PATH`. |
+| `yt-dlp` | YouTube search/playback. Discovered via `YTDLP_PATH`, Moodify's managed tools dir, `PATH`, then next to the app. |
+| `ffmpeg` | Loudnorm and live-radio/Deezer stream playback. Via `FFMPEG_PATH` / `MOODIFY_FFMPEG`, next to the app, then `PATH`. |
 
 Everything else (decoding, EQ, Spotify decryption) is built in.
 
@@ -91,6 +121,8 @@ Everything else (decoding, EQ, Spotify decryption) is built in.
 - Moodify's own library database is read from
   `%APPDATA%\MusicPlayer\MusicPlayer\moodify.db` when present
   (override with `$MOODIFY_DB`); it is never created by this app.
+- Downloaded songs without embedded cover art are looked up on Deezer by
+  artist and title. Other local files are never looked up.
 - In guest mode nothing is sent to Spotify. When paired, playback is
   reported to Spotify (including via Connect) so history/Last.fm/
   Wrapped behave like the official client.
@@ -104,27 +136,29 @@ default `US`), `MOODIFY_DISCORD_CLIENT_ID`, `MOODIFY_DISCORD_ASSET`.
 You need a Rust toolchain (edition 2021) plus platform libraries:
 
 - **Windows**: MSVC toolchain + Windows SDK. The release workflow
-  (`.github/workflows/combined-release.yml` in the parent repo) builds
+  (`.github/workflows/combined-release.yml`) builds
   `Moodify-windows-x64.zip` on `windows-latest`.
 - **Linux**: `libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev
-  libvulkan-dev pkg-config`. The workflow builds
+  libvulkan-dev libssl-dev pkg-config`. The workflow builds
   `Moodify-linux-x64.tar.gz` on `ubuntu-latest`.
 - **macOS**: Xcode Command Line Tools.
 
 ```sh
 cargo build --release -p moodify        # -> target/release/Moodify(.exe)
-cargo test -p moodify-bridge -p moodify-spotify -p moodify-playback -p moodify-audio-engine
+cargo test --workspace
 ```
 
-Releases are produced by pushing a `combined-v*` tag (or running the
-workflow manually); binaries land on the GitHub Release page.
+To release: set `version` in `Cargo.toml`, update `RELEASE_NOTES.md`
+(its first three bullets are shown in the app after an update), then push
+a matching `combined-v<version>` tag. The workflow runs the tests, checks
+that the versions agree, and publishes the binaries.
 
 ## Architecture
 
 See `INTEGRATION.md` for the full graft map. In short: the app is a
 Rust workspace — `moodify-app` (UI shell/pages), `moodify-playback`
-(queue engine + output), `moodify-audio-engine` (decoders, EQ/DSP,
-ffmpeg path), `moodify-spotify` (Spotify transport/catalog/decryption),
+(queue engine + output), `moodify-audio-engine` (decoders, output, pitch,
+EQ, limiter, ffmpeg path), `moodify-spotify` (Spotify transport/catalog/decryption),
 `moodify-proto` (protocol constants), `moodify-bridge` (adapter to
 Moodify's `moodify-core` / `moodify-audio` resolver / `moodify-storage`
 SQLite library / `moodify-clients`), on the vendored `rust-glass` UI
@@ -138,7 +172,11 @@ the UI only sends commands and reads snapshots.
 - Spotify Connect is experimental (no Jam, no LAN pairing, no remote
   queue reordering); Moodify-source tracks are excluded from it.
 - Loudnorm is single-pass dynamic normalization, not measured LUFS
-  matching; pitch/loudnorm changes apply from the next track.
+  matching.
+- Pitch, equalizer and effects need Moodify itself to play. They do
+  nothing while another device plays through Spotify Connect.
+- YouTube playback and downloads depend on `yt-dlp` and can stop working
+  when YouTube changes or limits access.
 - Together listening rooms are not included in this build.
 
 ## Third-party / licenses

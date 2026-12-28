@@ -66,7 +66,7 @@ impl PlayTracker {
 
     pub fn observe(&mut self, s: &PlayerState, now: Instant, wall_ms: u64) -> Option<PlayReport> {
         let uri = s.now_playing.as_ref().map(|t| t.uri.clone());
-        let valid = uri.as_deref().is_some_and(reportable);
+        let valid = !s.from_youtube && uri.as_deref().is_some_and(reportable);
         let context = if s.context_uri.starts_with("spotify:")
             && !s.context_uri.starts_with("spotify:local")
         {

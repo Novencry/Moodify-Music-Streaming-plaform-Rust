@@ -93,6 +93,12 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     return o;
 }
 
+// One color sample of an NV12 picture, whose color plane starts at `rows`.
+fn chroma(at: vec2i, rows: i32) -> vec2f {
+    let p = vec2i(at.x * 2, rows + at.y);
+    return vec2f(textureLoad(image, p, 0).r, textureLoad(image, p + vec2i(1, 0), 0).r);
+}
+
 @fragment
 fn fs(in: VOut) -> @location(0) vec4f {
     let s = shapes[in.i];
@@ -109,14 +115,41 @@ fn fs(in: VOut) -> @location(0) vec4f {
     if (s.kind == NV12) {
         // The aligned Y plane is followed by interleaved CbCr at half resolution.
         // Clamp to visible texel centres so the driver padding cannot bleed in.
-        let dims = textureDimensions(image);
-        let xy = clamp(in.t, vec2f(0.5), s.uv.zw - 0.5);
-        // Full-range BT.709, matching the native video processor.
-        let y = textureSampleLevel(image, samp, xy / vec2f(dims), 0.0).r;
-        let uv = vec2i(i32(xy.x * 0.5)*2, i32(dims.y / 3u * 2u) + i32(xy.y * 0.5));
-        let u = textureLoad(image, uv, 0).r - 128.0/255.0;
-        let v = textureLoad(image, uv + vec2i(1,0), 0).r - 128.0/255.0;
-        let rgb = clamp(vec3f(y + 1.5748*v, y - 0.187324*u - 0.468124*v, y + 1.8556*u), vec3f(0.), vec3f(1.));
+        let dims = vec2f(textureDimensions(image));
+        let rows = i32(dims.y) / 3 * 2;
+        // Drawn smaller than it is, every pixel averages the ones it covers.
+        let step = (s.uv.zw - s.uv.xy) / max(s.rect.zw - s.rect.xy, vec2f(1.));
+        let n = vec2i(clamp(ceil(step), vec2f(1.), vec2f(6.)));
+        var y = 0.0;
+        for (var j = 0; j < n.y; j++) {
+            for (var i = 0; i < n.x; i++) {
+                let at = in.t + ((vec2f(vec2i(i, j)) + 0.5) / vec2f(n) - 0.5) * step;
+                y += textureSampleLevel(image, samp, clamp(at, s.uv.xy + 0.5, s.uv.zw - 0.5) / dims, 0.0).r;
+            }
+        }
+        y /= f32(n.x * n.y);
+        // Color has half the resolution and is blended by hand: its two
+        // channels alternate, so the sampler would mix them.
+        let lo = vec2i(s.uv.xy * 0.5);
+        let hi = vec2i(s.uv.zw * 0.5) - 1;
+        let c = in.t * 0.5 - 0.5;
+        let f = fract(c);
+        let a = clamp(vec2i(floor(c)), lo, hi);
+        let b = clamp(vec2i(floor(c)) + 1, lo, hi);
+        let uv = mix(mix(chroma(a, rows), chroma(vec2i(b.x, a.y), rows), f.x),
+                     mix(chroma(vec2i(a.x, b.y), rows), chroma(b, rows), f.x), f.y);
+        var u = uv.x - 128.0/255.0;
+        var v = uv.y - 128.0/255.0;
+        if (s.color2.x > 0.5) {
+            y = (y * 255.0 - 16.0) / 219.0;
+            u *= 255.0/224.0;
+            v *= 255.0/224.0;
+        }
+        var rgb = vec3f(y + 1.5748*v, y - 0.187324*u - 0.468124*v, y + 1.8556*u);
+        if (s.color2.y > 0.5) {
+            rgb = vec3f(y + 1.402*v, y - 0.344136*u - 0.714136*v, y + 1.772*u);
+        }
+        rgb = clamp(rgb, vec3f(0.), vec3f(1.));
         return vec4f(rgb, 1.) * s.color.a * clip_coverage(s.clip, p) * mask_coverage(s.mask, p);
     }
     if (s.kind == HALF) {

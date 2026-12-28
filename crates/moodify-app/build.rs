@@ -20,11 +20,10 @@ fn main() {
     res.set_language(0x0409);
     res.set_icon(icon.to_str().expect("icon path"));
     res.set("ProductName", "Moodify");
-    res.set("FileDescription", "Moodify (combined)");
+    res.set("FileDescription", "Moodify");
     res.set("OriginalFilename", "Moodify.exe");
     res.set("InternalName", "Moodify");
     res.set("CompanyName", "Moodify");
-    res.set("LegalCopyright", "Copyright (c) 2026 Moodify / Moodify contributors");
-    res.set("Comments", "Moodify combined - Moodify UI/engine with Moodify sources");
+    res.set("LegalCopyright", "Copyright (c) 2026 Moodify contributors");
     res.compile().expect("compile Windows resources");
 }

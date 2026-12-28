@@ -89,7 +89,10 @@ impl Headless {
         }
         let view = &self.view;
         let t1 = std::time::Instant::now();
-        self.renderer.render(&self.ctx.paint.data, view, self.size.0, self.size.1);
+        // Like the window, it keeps the last picture when nothing changed.
+        if self.renderer.prepare(&self.ctx.paint.data, self.size.0, self.size.1) {
+            self.renderer.draw(&self.ctx.paint.data, view);
+        }
         self.info.encode_ms = t1.elapsed().as_secs_f32() * 1000.0;
         let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
         let stats = self.renderer.poll_stats();
