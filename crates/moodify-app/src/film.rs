@@ -149,7 +149,7 @@ use windows::{
     core::{Interface, GUID},
     Win32::{
         Foundation::HMODULE,
-        Graphics::{Direct3D::D3D_DRIVER_TYPE_HARDWARE, Direct3D11::*},
+        Graphics::{Direct3D::D3D_DRIVER_TYPE_HARDWARE, Direct3D11::*, Dxgi::IDXGIDevice3},
         Media::MediaFoundation::*,
         System::Com::{StructuredStorage::PROPVARIANT, *},
         UI::Shell::SHCreateMemStream,
@@ -180,16 +180,66 @@ impl Drop for Media {
 fn play(clip: &[u8], tx: &SyncSender<Picture>) -> Option<()> {
     let mut started = false;
     decode(clip, tx, true, &mut started);
+    tidy();
     if !started {
         decode(clip, tx, false, &mut started);
     }
     None
 }
 
+/// The connection to the graphics card, shared by all videos: drivers do not
+/// give back everything a closed one used.
+#[cfg(windows)]
+struct Card {
+    settings: IMFAttributes,
+    device: ID3D11Device,
+}
+// Both may be used from any thread; the device is protected below.
+#[cfg(windows)]
+unsafe impl Send for Card {}
+#[cfg(windows)]
+static CARD: std::sync::Mutex<Option<Card>> = std::sync::Mutex::new(None);
+
 /// Reader settings that hand the decoding to the graphics card.
 #[cfg(windows)]
 fn hardware() -> windows::core::Result<IMFAttributes> {
+    let mut card = CARD.lock().unwrap_or_else(|e| e.into_inner());
+    // A new driver or a sleeping PC can end the connection.
+    if let Some(c) = card.as_ref() {
+        if unsafe { c.device.GetDeviceRemovedReason() }.is_ok() {
+            return Ok(c.settings.clone());
+        }
+        *card = None;
+    }
+    let new = connect()?;
+    Ok(card.insert(new).settings.clone())
+}
+
+/// Has the driver free the memory of a closed video now instead of some day.
+#[cfg(windows)]
+fn tidy() {
+    let card = CARD.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(card) = card.as_ref() else { return };
     unsafe {
+        if let Ok(context) = card.device.GetImmediateContext() {
+            context.ClearState();
+            context.Flush();
+        }
+        if let Ok(device) = card.device.cast::<IDXGIDevice3>() {
+            device.Trim()
+        }
+    }
+}
+
+#[cfg(windows)]
+fn connect() -> windows::core::Result<Card> {
+    static KEEP: std::sync::Once = std::sync::Once::new();
+    unsafe {
+        // The connection outlives the thread that made it.
+        KEEP.call_once(|| {
+            let _ = CoIncrementMTAUsage();
+            let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+        });
         let mut device: Option<ID3D11Device> = None;
         D3D11CreateDevice(
             None,
@@ -215,7 +265,7 @@ fn hardware() -> windows::core::Result<IMFAttributes> {
         MFCreateAttributes(&mut settings, 1)?;
         let settings = settings.ok_or_else(windows::core::Error::empty)?;
         settings.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &manager)?;
-        Ok(settings)
+        Ok(Card { settings, device })
     }
 }
 

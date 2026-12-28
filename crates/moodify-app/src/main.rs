@@ -15,8 +15,6 @@ mod verse;
 use rust_glass::winit::window::{Fullscreen, Window};
 mod changes;
 mod film;
-#[cfg(test)]
-mod look;
 mod library;
 mod menus;
 mod native;

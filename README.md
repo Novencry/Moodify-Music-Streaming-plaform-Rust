@@ -84,7 +84,7 @@ Moodify library, Recents and Liked Songs from your local Moodify data.
 - **Fullscreen player** (F11): artwork and controls beside large lyrics
   that fill as they are sung. Space plays or pauses, the arrow keys
   seek and change the volume, Esc closes it.
-- Lyrics (synced + karaoke) for songs from any source, Canvas loops, artist pages, credits.
+- Lyrics (synced + karaoke) for songs from any source, Canvas loops (Spotify songs that have one), artist pages, credits.
 - 120 fps UI when open (Eco mode: 30 fps), GPU-rendered with a
   high-performance adapter preference on Windows.
 

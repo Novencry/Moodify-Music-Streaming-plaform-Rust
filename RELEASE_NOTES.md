@@ -26,6 +26,7 @@
 - Loud parts are limited more cleanly, which is easiest to hear with a boosted equalizer. Boosted sound is about 1 dB quieter for it.
 - Songs with another sample rate than the sound card are converted more accurately.
 - The sleep timer’s “End of track” stops exactly where the song ends. It could miss the end of songs from YouTube and keep playing.
+- Canvas, the short looping video some Spotify songs have, is now on by default (Settings, “Canvas in Now Playing”). It plays at its full size and frame rate with correct colors, decoded by the graphics card. It used to be small, choppy and washed out.
 - Moodify needs about 40% less processor time while music plays, and far less while it is paused, with the same picture and sound. While other windows hide it completely, it draws only four times a second.
 - YouTube search results show their covers.
 - YouTube searches with very large results could stall for up to a minute and fail, and downloads could freeze when yt-dlp printed many warnings.
