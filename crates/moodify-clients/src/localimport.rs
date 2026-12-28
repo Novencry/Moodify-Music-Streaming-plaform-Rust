@@ -99,9 +99,13 @@ pub fn file_url(path: &Path) -> String {
 }
 
 fn complete_base_name(path: &Path) -> String {
-    match path.file_stem() {
-        Some(stem) => stem.to_string_lossy().into_owned(),
-        None => path.to_string_lossy().into_owned(),
+    // Split on both separators so Windows-style paths (e.g. from .m3u
+    // playlists) still yield just the file name on any platform.
+    let raw = path.to_string_lossy();
+    let name = raw.rsplit(['/', '\\']).next().unwrap_or(&raw);
+    match name.rfind('.') {
+        Some(idx) if idx > 0 => name[..idx].to_string(),
+        _ => name.to_string(),
     }
 }
 

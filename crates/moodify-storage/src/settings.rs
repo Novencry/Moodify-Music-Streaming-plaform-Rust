@@ -55,6 +55,30 @@ pub struct SettingsStore {
     mem: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, SettingsValue>>>,
 }
 
+/// Non-Windows stores are in-memory; sharing one map per root makes two
+/// stores with the same root observe each other's writes (the registry
+/// behaviour Windows gets for free), instead of each starting empty.
+#[cfg(not(windows))]
+static MEM_STORES: std::sync::Mutex<
+    std::collections::HashMap<
+        String,
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, SettingsValue>>>,
+    >,
+> = std::sync::Mutex::new(std::collections::HashMap::new());
+
+#[cfg(not(windows))]
+fn mem_for_root(
+    root: &str,
+) -> std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, SettingsValue>>> {
+    let mut stores = MEM_STORES.lock().unwrap_or_else(|e| e.into_inner());
+    stores
+        .entry(root.to_string())
+        .or_insert_with(|| {
+            std::sync::Arc::new(std::sync::Mutex::new(Default::default()))
+        })
+        .clone()
+}
+
 impl Default for SettingsStore {
     fn default() -> Self {
         Self::new()
@@ -63,18 +87,20 @@ impl Default for SettingsStore {
 
 impl SettingsStore {
     pub fn new() -> Self {
+        let root = r"Software\MusicPlayer\MusicPlayer".to_string();
         SettingsStore {
-            root: r"Software\MusicPlayer\MusicPlayer".to_string(),
             #[cfg(not(windows))]
-            mem: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
+            mem: mem_for_root(&root),
+            root,
         }
     }
 
     pub fn with_root(root: impl Into<String>) -> Self {
+        let root = root.into();
         SettingsStore {
-            root: root.into(),
             #[cfg(not(windows))]
-            mem: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
+            mem: mem_for_root(&root),
+            root,
         }
     }
 
