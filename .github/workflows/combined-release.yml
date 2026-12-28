@@ -1,6 +1,6 @@
-name: Combined release
+name: Release
 
-# Builds the combined Moodify app (repo-root workspace) for Windows and Linux.
+# Builds Moodify for Windows and Linux.
 # Triggered by pushing a `combined-v*` tag (creates a GitHub Release
 # with both binaries) or manually via "Run workflow".
 
@@ -11,10 +11,40 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  # Bundled third-party tools are pinned: bumping one is a reviewed change.
+  YTDLP_VERSION: "2026.12.06"
+  YTDLP_EXE_SHA256: ac8abef21e2c2a6a341cff7969b05497aad40390b22beb5ab1bd1cdcf8792df5
+  FFMPEG_VERSION: "9.1"
+  FFMPEG_ZIP_SHA256: b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  # The tag, the binary and the in-app notes must agree, or the updater
+  # would offer the same release forever.
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - name: Checkout
+        run: git clone --depth 1 --single-branch --branch "${{ github.ref_name }}" "https://github.com/${{ github.repository }}.git" .
+      - id: v
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test -n "$VERSION"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "combined-v$VERSION" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $VERSION"; exit 1
+          fi
+          head -1 RELEASE_NOTES.md | grep -qx "# Moodify $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
   build-windows:
+    needs: [test, version]
     runs-on: windows-latest
     steps:
       # Manual shallow clone: actions/checkout kept failing on this
@@ -29,14 +59,21 @@ jobs:
       - name: Package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/Moodify.exe dist/
-          Copy-Item README.md dist/
-          Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe -OutFile dist/yt-dlp.exe
-          Invoke-WebRequest https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip -OutFile ffmpeg.zip
+          $ErrorActionPreference = "Stop"
+          function Get-Verified($Uri, $OutFile, $Sha256) {
+            Invoke-WebRequest $Uri -OutFile $OutFile -MaximumRetryCount 5 -RetryIntervalSec 15
+            $actual = (Get-FileHash $OutFile -Algorithm SHA256).Hash
+            if ($actual -ne $Sha256) { throw "checksum mismatch for ${OutFile}: $actual" }
+          }
+          New-Item -ItemType Directory -Force dist/licenses | Out-Null
+          Get-Verified "https://github.com/yt-dlp/yt-dlp/releases/download/$env:YTDLP_VERSION/yt-dlp.exe" dist/yt-dlp.exe $env:YTDLP_EXE_SHA256
+          Get-Verified "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-$env:FFMPEG_VERSION-essentials_build.zip" ffmpeg.zip $env:FFMPEG_ZIP_SHA256
           Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-extract -Force
-          Copy-Item ffmpeg-extract/ffmpeg-*-essentials_build/bin/ffmpeg.exe dist/
-          Compress-Archive -Path dist/Moodify.exe,dist/README.md,dist/yt-dlp.exe,dist/ffmpeg.exe -DestinationPath "Moodify-windows-x64.zip" -Force
+          Copy-Item ffmpeg-extract/ffmpeg-*/bin/ffmpeg.exe dist/
+          Copy-Item ffmpeg-extract/ffmpeg-*/LICENSE dist/licenses/ffmpeg-LICENSE.txt
+          Copy-Item LICENSE dist/licenses/Moodify-LICENSE.txt
+          Copy-Item target/release/Moodify.exe, README.md, THIRD_PARTY.md dist/
+          Compress-Archive -Path dist/* -DestinationPath Moodify-windows-x64.zip -Force
           Move-Item Moodify-windows-x64.zip dist/
       - uses: actions/upload-artifact@v4
         with:
@@ -44,6 +81,7 @@ jobs:
           path: dist/Moodify-windows-x64.zip
 
   build-linux:
+    needs: [test, version]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -52,20 +90,29 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libvulkan-dev pkg-config
+          sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libvulkan-dev libssl-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
       - name: Build release binary
         run: cargo build --release -p moodify --locked
       - name: Package
         run: |
-          mkdir -p dist/Moodify-linux-x64
-          cp target/release/Moodify dist/Moodify-linux-x64/
-          cp README.md dist/Moodify-linux-x64/
-          curl -fsSL -o dist/Moodify-linux-x64/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp
-          chmod +x dist/Moodify-linux-x64/yt-dlp
-          curl -fsSL -o ffmpeg.tar.xz https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz
-          tar -xJf ffmpeg.tar.xz
-          cp ffmpeg-*-amd64-static/ffmpeg dist/Moodify-linux-x64/
+          set -euo pipefail
+          OUT=dist/Moodify-linux-x64
+          mkdir -p "$OUT/licenses"
+          cp target/release/Moodify README.md THIRD_PARTY.md "$OUT/"
+          cp LICENSE "$OUT/licenses/Moodify-LICENSE.txt"
+          # yt-dlp_linux is standalone; the plain `yt-dlp` asset needs Python.
+          BASE="https://github.com/yt-dlp/yt-dlp/releases/download/$YTDLP_VERSION"
+          curl -fsSL --retry 5 -o yt-dlp_linux "$BASE/yt-dlp_linux"
+          curl -fsSL --retry 5 "$BASE/SHA2-256SUMS" | grep ' yt-dlp_linux$' | sha256sum -c -
+          install -m 0755 yt-dlp_linux "$OUT/yt-dlp"
+          # This source only publishes a rolling build with an MD5.
+          FF=ffmpeg-release-amd64-static.tar.xz
+          curl -fsSL --retry 5 -O "https://johnvansickle.com/ffmpeg/releases/$FF"
+          curl -fsSL --retry 5 "https://johnvansickle.com/ffmpeg/releases/$FF.md5" | md5sum -c -
+          mkdir ffmpeg-extract && tar -xJf "$FF" -C ffmpeg-extract --strip-components=1
+          install -m 0755 ffmpeg-extract/ffmpeg "$OUT/ffmpeg"
+          cp ffmpeg-extract/GPLv3.txt "$OUT/licenses/ffmpeg-LICENSE.txt"
           tar -czf dist/Moodify-linux-x64.tar.gz -C dist Moodify-linux-x64
       - uses: actions/upload-artifact@v4
         with:
@@ -73,7 +120,7 @@ jobs:
           path: dist/Moodify-linux-x64.tar.gz
 
   build-installer:
-    needs: build-windows
+    needs: [version, build-windows]
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -92,14 +139,15 @@ jobs:
           Expand-Archive dist-artifact/Moodify-windows-x64.zip -DestinationPath dist-installer-src -Force
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (!(Test-Path $iscc)) { $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe" }
-          & $iscc "/DSrcDir=$PWD\dist-installer-src" "/DOutDir=$PWD\dist" installer/Moodify.iss
+          & $iscc "/DSrcDir=$PWD\dist-installer-src" "/DOutDir=$PWD\dist" "/DAppVersion=${{ needs.version.outputs.version }}" installer/Moodify.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
       - uses: actions/upload-artifact@v4
         with:
           name: Moodify-Setup
           path: dist/Moodify-Setup.exe
 
   build-deb:
-    needs: build-linux
+    needs: [version, build-linux]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -112,8 +160,10 @@ jobs:
       - name: Build deb package
         run: |
           tar -xzf deb-src/Moodify-linux-x64.tar.gz -C deb-src
-          VERSION="${GITHUB_REF_NAME#combined-v}"
-          if [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION=0.1.0; fi
+          VERSION="${{ needs.version.outputs.version }}"
+          # dpkg-shlibdeps resolves dependencies from the installed libraries.
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev libasound2-dev libssl-dev
           mkdir -p dist
           bash installer/build-deb.sh "deb-src/Moodify-linux-x64/Moodify" "$VERSION" "dist/moodify_${VERSION}_amd64.deb"
       - uses: actions/upload-artifact@v4
@@ -122,10 +172,14 @@ jobs:
           path: dist/*.deb
 
   release:
-    needs: [build-windows, build-linux, build-installer, build-deb]
+    needs: [version, build-windows, build-linux, build-installer, build-deb]
     if: startsWith(github.ref, 'refs/tags/combined-v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
+      - name: Checkout
+        run: git clone --depth 1 --single-branch --branch "${{ github.ref_name }}" "https://github.com/${{ github.repository }}.git" src
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -137,5 +191,6 @@ jobs:
           cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
+          name: Moodify ${{ needs.version.outputs.version }}
+          body_path: src/RELEASE_NOTES.md
           files: dist/*
-          generate_release_notes: true

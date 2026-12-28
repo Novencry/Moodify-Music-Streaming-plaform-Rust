@@ -8,7 +8,7 @@ members = [
     "crates/moodify-cli",
     "crates/moodify-app",
     # --- grafted from Moodify's Rust port (moodify-ui intentionally NOT
-    # included: the Rustify UI shell replaces it, saving the UI port) ---
+    # included: moodify-app is the UI) ---
     "crates/moodify-core",
     "crates/moodify-audio",
     "crates/moodify-storage",
@@ -17,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
 
@@ -26,3 +26,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", features = ["json"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+
+# Slower to build, but smaller and with less work for the processor.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Live pitch shifting has to keep up with the song in test builds as well.
+[profile.dev.package.moodify-audio-engine]
+opt-level = 3
+[profile.dev.package.symphonia-core]
+opt-level = 3

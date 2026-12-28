@@ -1,4 +1,4 @@
-use crate::updater::{version_newer, CURRENT_VERSION};
+use crate::updater::{version_newer, CURRENT_VERSION, TOOLS};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
@@ -13,29 +13,89 @@ use windows::{
 use windows_registry::{Transaction, CURRENT_USER};
 
 const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Moodify";
+/// Written by installer/Moodify.iss (its AppId plus Inno Setup's suffix).
+const INNO_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{9A3F6C2E-7B41-4E8D-9C2A-5D6E7F8A9B0C}_is1";
+/// The end of a setup file. Version 1 is the app and this mark; version 2, made
+/// by installer/make_setup.py, is the app, each of `TOOLS`, their lengths (u64,
+/// little endian, 0 for a tool that is not inside) and this mark.
 const TRAILER: &[u8; 16] = b"Moodify.Setup.v1";
+const TRAILER_2: &[u8; 16] = b"Moodify.Setup.v2";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub fn is_setup(file: &mut File) -> io::Result<bool> {
     let mut tail = [0; TRAILER.len()];
     file.seek(SeekFrom::End(-(tail.len() as i64)))?;
     file.read_exact(&mut tail)?;
-    Ok(&tail == TRAILER)
+    Ok(&tail == TRAILER || &tail == TRAILER_2)
 }
 
-fn copy_payload(source: &Path, dest: &Path) -> Result<()> {
-    let mut input = File::open(source)?;
-    let mut size = input.metadata()?.len();
-    if is_setup(&mut input)? {
-        size -= TRAILER.len() as u64;
+/// A program to install: a stretch of a file.
+struct Part {
+    file: PathBuf,
+    start: u64,
+    len: u64,
+}
+
+impl Part {
+    fn whole(file: PathBuf) -> io::Result<Self> {
+        let len = file.metadata()?.len();
+        Ok(Self {
+            file,
+            start: 0,
+            len,
+        })
     }
-    input.rewind()?;
-    let mut output = File::create_new(dest)?;
-    if io::copy(&mut input.take(size), &mut output)? != size {
-        return Err("Incomplete installer. Download Moodify again.".into());
+
+    fn copy(&self, dest: &Path) -> Result<()> {
+        let mut input = File::open(&self.file)?;
+        input.seek(SeekFrom::Start(self.start))?;
+        let mut output = File::create_new(dest)?;
+        if io::copy(&mut input.take(self.len), &mut output)? != self.len {
+            return Err(INCOMPLETE.into());
+        }
+        output.sync_all()?;
+        Ok(())
     }
-    output.sync_all()?;
-    Ok(())
+}
+
+const INCOMPLETE: &str = "Incomplete installer. Download Moodify again.";
+
+/// The app and the tools in `source`. Tools that are not inside it are taken
+/// from the same folder, where the portable package keeps them.
+fn contents(source: &Path) -> Result<(Part, Vec<(&'static str, Part)>)> {
+    let mut app = Part::whole(source.to_owned())?;
+    let mut inside = [0; TOOLS.len()];
+    let mut file = File::open(source)?;
+    if app.len >= TRAILER.len() as u64 && is_setup(&mut file)? {
+        let mut end = app.len - TRAILER.len() as u64;
+        let mut mark = [0; TRAILER.len()];
+        file.seek(SeekFrom::Start(end))?;
+        file.read_exact(&mut mark)?;
+        if &mark == TRAILER_2 {
+            end = end.checked_sub(8 * TOOLS.len() as u64).ok_or(INCOMPLETE)?;
+            file.seek(SeekFrom::Start(end))?;
+            for len in &mut inside {
+                let mut bytes = [0; 8];
+                file.read_exact(&mut bytes)?;
+                *len = u64::from_le_bytes(bytes);
+                end = end.checked_sub(*len).ok_or(INCOMPLETE)?;
+            }
+        }
+        app.len = end;
+    }
+    let mut start = app.len;
+    let mut tools = Vec::new();
+    for (name, len) in TOOLS.into_iter().zip(inside) {
+        let beside = source.with_file_name(name);
+        if len > 0 {
+            let file = source.to_owned();
+            tools.push((name, Part { file, start, len }));
+            start += len;
+        } else if beside.is_file() {
+            tools.push((name, Part::whole(beside)?));
+        }
+    }
+    Ok((app, tools))
 }
 
 fn folder(id: &GUID) -> Result<PathBuf> {
@@ -48,7 +108,11 @@ fn folder(id: &GUID) -> Result<PathBuf> {
 }
 
 pub fn registered() -> Option<PathBuf> {
-    let key = CURRENT_USER.open(KEY).ok()?;
+    registered_in(KEY)
+}
+
+fn registered_in(key: &str) -> Option<PathBuf> {
+    let key = CURRENT_USER.open(key).ok()?;
     Some(PathBuf::from(key.get_string("InstallLocation").ok()?).join("Moodify.exe"))
 }
 
@@ -78,10 +142,13 @@ pub fn default_dir() -> PathBuf {
 }
 
 pub fn sync_version(exe: &Path) -> bool {
-    if !installed(exe) {
+    let Some(path) = [KEY, INNO_KEY]
+        .into_iter()
+        .find(|key| registered_in(key).is_some_and(|target| same_target(&target, exe)))
+    else {
         return false;
-    }
-    if let Ok(key) = CURRENT_USER.options().read().write().open(KEY) {
+    };
+    if let Ok(key) = CURRENT_USER.options().read().write().open(path) {
         if key.get_string("DisplayVersion").ok().as_deref() != Some(CURRENT_VERSION) {
             let _ = key.set_string("DisplayVersion", CURRENT_VERSION);
             if let Ok(info) = exe.metadata() {
@@ -180,15 +247,23 @@ impl Locations {
         if !fresh && previous.is_none() && fs::read_dir(dir)?.next().is_some() {
             return Err("Choose an empty folder or create a new one.".into());
         }
-        super::drives::check_space(dir, source.metadata()?.len())?;
+        let (app, tools) = contents(source)?;
+        let tools: Vec<_> = tools
+            .into_iter()
+            .map(|(name, from)| (from, dir.join(name)))
+            .filter(|(from, to)| !same_target(&from.file, to))
+            .collect();
+        let size = app.len + tools.iter().map(|(from, _)| from.len).sum::<u64>();
+        super::drives::check_space(dir, size)?;
         fs::create_dir_all(dir)?;
         let stage = dir.join(format!("{}.tmp", uuid::Uuid::new_v4()));
         let backup = dir.join(format!("Moodify.exe.{}.previous", uuid::Uuid::new_v4()));
         let mut saved = false;
         let mut placed = false;
         let mut created = Vec::new();
+        let mut added = Vec::new();
         let result = (|| -> Result<()> {
-            copy_payload(source, &stage)?;
+            app.copy(&stage)?;
             if previous.is_some() && exe.try_exists()? {
                 crate::instance::close_running(Some(&exe))
                     .map_err(|error| io::Error::other(error))?;
@@ -197,6 +272,19 @@ impl Locations {
             }
             fs::rename(&stage, &exe)?;
             placed = true;
+            for (from, to) in &tools {
+                if to.try_exists()? {
+                    // An existing tool may be in use; the old one still works.
+                    // Swapped in one step, so it is never left half written.
+                    let new = dir.join(format!("{}.tmp", uuid::Uuid::new_v4()));
+                    if from.copy(&new).is_err() || fs::rename(&new, to).is_err() {
+                        let _ = fs::remove_file(&new);
+                    }
+                } else {
+                    added.push(to);
+                    from.copy(to)?;
+                }
+            }
             for link in std::iter::once(&self.menu).chain(self.desktop.iter()) {
                 if shortcut(link, &exe, true)? {
                     created.push(link);
@@ -222,6 +310,9 @@ impl Locations {
         if result.is_err() {
             for link in created {
                 let _ = fs::remove_file(link);
+            }
+            for tool in added {
+                let _ = fs::remove_file(tool);
             }
             let _ = fs::remove_file(stage);
             if placed {
@@ -318,12 +409,63 @@ fn remove_installed() -> Result<()> {
     for path in std::iter::once(&locations.menu).chain(locations.desktop.iter()) {
         let _ = shortcut(path, &exe, false);
     }
+    for name in TOOLS {
+        let _ = fs::remove_file(exe.with_file_name(name));
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pack(app: &[u8], tools: [&[u8]; 2]) -> Vec<u8> {
+        let mut out = [app, tools[0], tools[1]].concat();
+        for tool in tools {
+            out.extend((tool.len() as u64).to_le_bytes());
+        }
+        out.extend(TRAILER_2);
+        out
+    }
+
+    #[test]
+    fn setup_carries_the_tools() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("Moodify parts {}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp)?;
+        let setup = tmp.join("Setup.exe");
+        let read = |bytes: &[u8]| -> Result<Vec<Vec<u8>>> {
+            fs::write(&setup, bytes)?;
+            let (app, tools) = contents(&setup)?;
+            let mut out = Vec::new();
+            for part in std::iter::once(&app).chain(tools.iter().map(|(_, part)| part)) {
+                let dest = tmp.join(uuid::Uuid::new_v4().to_string());
+                part.copy(&dest)?;
+                out.push(fs::read(dest)?);
+            }
+            Ok(out)
+        };
+        let result = (|| -> Result<()> {
+            let all = pack(b"app", [b"first tool", b"second"]);
+            assert_eq!(read(&all)?, [&b"app"[..], b"first tool", b"second"]);
+            assert_eq!(read(&pack(b"app", [b"", b"second"]))?, [&b"app"[..], b"second"]);
+            assert_eq!(read(&[&b"app"[..], TRAILER].concat())?, [b"app"]);
+            assert_eq!(read(b"a portable copy of the app")?, [b"a portable copy of the app"]);
+            assert_eq!(read(b"tiny")?, [b"tiny"]);
+            // Tools beside the file only count when they are not inside.
+            fs::write(tmp.join(TOOLS[0]), "beside")?;
+            assert_eq!(read(&all)?[1], b"first tool");
+            assert_eq!(read(&pack(b"app", [b"", b""]))?, [&b"app"[..], b"beside"]);
+            // Lengths that do not fit the file.
+            let mut bad = all.clone();
+            let at = bad.len() - 17;
+            bad[at] = 1;
+            assert!(read(&bad).is_err());
+            assert!(read(TRAILER_2).is_err());
+            Ok(())
+        })();
+        fs::remove_dir_all(tmp)?;
+        result
+    }
 
     #[test]
     fn setup_repairs_and_rolls_back_without_overwriting_other_files() -> Result<()> {
@@ -334,7 +476,7 @@ mod tests {
         fs::create_dir_all(&dir)?;
         let setup = tmp.join("Renamed.exe");
         let payload = b"Portable test file, no trailer";
-        fs::write(&setup, [payload.as_slice(), TRAILER].concat())?;
+        fs::write(&setup, pack(payload, [b"tool", b""]))?;
         let mut locations = Locations {
             key: format!(r"Software\MoodifyTest-{id}"),
             menu: tmp.join("Start.lnk"),
@@ -345,9 +487,11 @@ mod tests {
             fs::write(&exe, "unrelated")?;
             assert!(locations.install(&setup, &dir).is_err());
             assert_eq!(fs::read(&exe)?, b"unrelated");
+            assert!(!dir.join(TOOLS[0]).exists());
             fs::remove_file(&exe)?;
             locations.install(&setup, &dir)?;
             assert_eq!(fs::read(&exe)?, payload);
+            assert_eq!(fs::read(dir.join(TOOLS[0]))?, b"tool");
             assert!(locations.menu.is_file() && !desktop.exists());
             let key = CURRENT_USER.open(&locations.key)?;
             assert_eq!(key.get_string("DisplayVersion")?, CURRENT_VERSION);
@@ -363,9 +507,12 @@ mod tests {
             assert_eq!(fs::read(&desktop)?, b"foreign shortcut");
             assert_eq!(fs::read(&exe)?, b"old version");
             fs::remove_file(&desktop)?;
-            fs::write(&setup, payload)?;
+            fs::write(&setup, pack(payload, [b"newer", b"other"]))?;
             locations.install(&setup, &dir)?;
             assert_eq!(fs::read(&exe)?, payload);
+            assert_eq!(fs::read(dir.join(TOOLS[0]))?, b"newer");
+            assert_eq!(fs::read(dir.join(TOOLS[1]))?, b"other");
+            assert_eq!(fs::read_dir(&dir)?.count(), 3);
             assert!(desktop.is_file());
             let _apt = apartment()?;
             shortcut(&desktop, &setup, false)?;

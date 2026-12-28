@@ -2,7 +2,7 @@
 //! conversion to playable [`Track`] values. Decoding itself lives in
 //! `moodify-audio-engine::decode_file` (Symphonia: MP3/AAC/FLAC/Ogg/WAV).
 
-use crate::catalog::{AlbumRef, ArtistRef, Track};
+use crate::catalog::{AlbumRef, ArtistRef, ImageSet, ImageSource, Track};
 use crate::error::SpotifyError;
 use crate::user_data::data_dir;
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,9 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-const AUDIO_EXTS: &[&str] = &["mp3", "flac", "ogg", "oga", "wav", "m4a", "aac"];
+/// Marks an image address as the cover embedded in a local audio file.
+pub const COVER_PREFIX: &str = "local-cover:";
+pub const AUDIO_EXTS: &[&str] = &["mp3", "flac", "ogg", "oga", "wav", "m4a", "aac"];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LocalFile {
@@ -52,7 +54,13 @@ impl LocalFile {
                 })
             },
             duration_ms: self.duration_ms,
-            art: Default::default(),
+            art: ImageSet {
+                sources: vec![ImageSource {
+                    url: format!("{COVER_PREFIX}{}", self.path.display()),
+                    width: None,
+                    height: None,
+                }],
+            },
             color: None,
             playable: true,
             explicit: false,
@@ -185,9 +193,22 @@ fn local_file_from_path(path: &Path, existing: &HashSet<String>) -> LocalFile {
     }
 }
 
+/// Path used for comparisons: Windows ignores case, so the same folder can
+/// be written in two ways.
+fn fold(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        path.to_string_lossy().to_lowercase().into()
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Scans `folders` recursively, replaces registry entries for those folders and
 /// persists the merged registry. Returns the complete updated registry.
 pub fn scan_and_register(folders: &[PathBuf]) -> Result<Vec<LocalFile>, SpotifyError> {
+    // Two downloads finishing together must not drop each other's entries.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut existing = load_registry();
     let mut paths: Vec<PathBuf> = Vec::new();
     for folder in folders {
@@ -201,7 +222,7 @@ pub fn scan_and_register(folders: &[PathBuf]) -> Result<Vec<LocalFile>, SpotifyE
     existing.retain(|f| {
         !folders
             .iter()
-            .any(|folder| f.path.starts_with(folder))
+            .any(|folder| fold(&f.path).starts_with(fold(folder)))
     });
     let mut ids: HashSet<_> = existing.iter().map(|f| f.uri.clone()).collect();
     for path in paths {
@@ -218,6 +239,17 @@ pub fn scan_and_register(folders: &[PathBuf]) -> Result<Vec<LocalFile>, SpotifyE
     });
     save_registry(&existing)?;
     Ok(existing)
+}
+
+/// Rescans `folder` only if it holds audio files that are not registered yet.
+pub fn register_new(folder: &Path) -> Result<(), SpotifyError> {
+    let mut paths = Vec::new();
+    collect_files(folder, &mut paths);
+    let known: HashSet<PathBuf> = load_registry().into_iter().map(|f| fold(&f.path)).collect();
+    if paths.iter().any(|p| !known.contains(&fold(p))) {
+        scan_and_register(&[folder.to_path_buf()])?;
+    }
+    Ok(())
 }
 
 pub fn path_for_uri(uri: &str) -> Option<PathBuf> {

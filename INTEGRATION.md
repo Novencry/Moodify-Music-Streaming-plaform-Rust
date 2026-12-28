@@ -7,23 +7,23 @@ engine and Spotify backend** (`crates/rustify`, `rustify-player`,
 and **Moodify DSP features** (crossfade, loudnorm, pitch) onto it.
 
 ```
-D:\Moodify\combined\
+./
   Cargo.toml            workspace (Rustify's, + 3 grafted members)
   assets/               moodify.ico (exe icon) + Rustify UI assets
   vendor/rust-glass     Rustify's vendored UI framework (0.4.0)
   crates/
     rustify-proto/      ┐
-    rustify-core/       │ copied from D:\rustify-main\rustify-main
+    rustify-core/       │ copied from upstream Rustify
     rustify-audio/      │ (+ DSP graft, see below)
     rustify-player/     │ (+ moodify: source + crossfade, see below)
     rustify-cli/        │
     rustify/            │ UI binary (worker.rs: Moodify search merge)
-    moodify-core/       ┐ copied from D:\Moodify\rust\crates
+    moodify-core/       ┐ copied from Moodify's Rust port
     moodify-audio/      ┘ trimmed (see "Deliberately dropped")
     moodify-bridge/     NEW: Moodify <-> Rustify Track/resolver adapter
 ```
 
-The original trees (`D:\rustify-main\…`, `D:\Moodify\rust\…`, Qt `src\`)
+The original trees (upstream Rustify, the Moodify Rust port and the Qt app)
 are untouched; this is a fork-and-graft experimental tree.
 
 ## How playback sources route
@@ -44,28 +44,33 @@ tracks on the Search page (empty when yt-dlp isn't installed).
 
 ## DSP graft (Moodify features around Rustify's EQ)
 
-Rustify's `EqRuntime` is **unchanged** and still runs in the `cpal`
-callback. Moodify features slot around it:
+`EqRuntime` runs in the `cpal` callback, after pitch and before the
+always-on look-ahead limiter (`limit.rs`). Moodify features slot around it:
 
 - **Settings storage** — `DspSettings { loudnorm_target, pitch_semitones,
   crossfade_ms }` on `EqShared` (`rustify-audio/src/eq.rs`), deliberately
   *outside* `EqConfig` so EQ-profile saves can't reset them. Set via
   `Player::set_dsp(loudnorm, pitch, crossfade_ms)`.
-- **ffmpeg loudnorm/pitch decode** — new `rustify-audio/src/ffmpeg.rs`:
-  `FfmpegDecoder` spawns ffmpeg with Moodify's exact filter strings
-  (`asetrate=…,aresample=48000,atempo=1/factor` for pitch;
-  `loudnorm=I={t}:TP=-1.5:LRA=11`), outputs f32le stereo 48 kHz on
-  `pipe:1`. It implements the new `PacketDecoder` trait
-  (`local.rs`) alongside Symphonia's `StreamDecoder`; the producer
-  thread in `playback.rs` is generic over it, so resample/queue/EQ are
-  shared. Seek respawns ffmpeg with input `-ss`.
-  Routing: at track start the engine uses ffmpeg iff
-  `DspSettings::needs_ffmpeg()`, for local files, Moodify files, and
-  Spotify tracks (decoded cache file via `AudioCache::path_for_uri`);
-  falls back to Symphonia when ffmpeg is missing/fails. Takes effect
-  from the next track (mid-track toggles don't re-decode). DJ speech
-  bypasses it, like it bypasses the music EQ.
-  Discovery: `$FFMPEG_PATH` / `$MOODIFY_FFMPEG`, then `PATH`.
+- **Pitch** — `pitch.rs`, live in the callback: a change glides in
+  within the sound that is playing and leaves speed and position alone.
+  At 0 it is switched out and the samples pass through untouched.
+- **ffmpeg loudnorm decode** — `ffmpeg.rs`: `FfmpegDecoder` runs
+  `loudnorm=I={t}:TP=-1.5:LRA=11` and outputs f32le stereo 48 kHz on
+  `pipe:1`. It implements the `PacketDecoder` trait (`local.rs`)
+  alongside Symphonia's `StreamDecoder`, so resampler, queue, pitch and
+  EQ are shared. Seek respawns ffmpeg with input `-ss`. Spotify's own
+  first Ogg page is skipped, because ffmpeg can't read past it.
+  Used when a loudness target is set, for local files, Moodify files and
+  cached Spotify tracks; without ffmpeg the song plays uncorrected. A
+  change reopens the current track in place. DJ speech bypasses it.
+  Discovery: `$FFMPEG_PATH` / `$MOODIFY_FFMPEG`, next to the app, `PATH`.
+- **Gapless** — `Player::follow_with`: about 8 s before a song ends the
+  engine opens the next one if it is on this device, and the output
+  carries on with it in the same stream. The callback counts songs and
+  frames in one atomic, so a seek or a changed queue in the last moment
+  still concerns the song that is heard.
+- **Lost output** — `Player::is_lost`: the engine reopens the song at its
+  position on the current output.
 - **Crossfade** — in the player engine (`run_active`): when auto-advance
   would move to a known next track, the next track starts
   `crossfade_ms` before the current one ends. The outgoing player is
@@ -165,6 +170,15 @@ Delivered in Phase 3 (2026-12-23):
   preference (`GpuPreference=2`, high performance) is registered for
   the exe at startup. rust-glass already requests a HighPerformance
   wgpu adapter (DX12/Vulkan hardware path).
+- **Less work for the same picture and sound** — a frame that looks like
+  the last one is not drawn or shown, and a window that others hide
+  completely draws four times a second (`vendor/rust-glass/README.md`).
+  Moodify asks for a frame when the player reports a new position
+  (`Player::on_change`), not on a timer of its own. Ten seconds after a
+  pause the output device rests (`Player::rest`, Windows only) until the
+  song goes on, and the engine waits for commands. Equalizer, limiter and
+  resampler take a shorter way while nothing moves, with bit-identical
+  output. Release builds use link-time optimization.
 - **Downloads + Offline tab** — album/playlist headers gained a
   Download button: Spotify tracks are saved via the decrypted-audio
   pipeline to `downloads/<album>/` (Moodify tracks via the bridge
@@ -204,7 +218,7 @@ cargo build -p moodify   # target\debug\Moodify.exe (dev) / --release
 Optional external tools (feature-gated by presence, app works without):
 `yt-dlp` (Moodify search/downloads; Moodify's discovery order applies),
 `ffmpeg` (`FFMPEG_PATH`/`MOODIFY_FFMPEG`/`PATH`; required only for
-loudnorm/pitch).
+loudnorm and live radio).
 
 ## Verification status
 

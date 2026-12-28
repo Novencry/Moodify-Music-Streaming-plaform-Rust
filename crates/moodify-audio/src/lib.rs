@@ -11,7 +11,7 @@
 //! What remains is the part Moodify doesn't have: the resolver chain
 //! (local/cached file -> .arch providers -> yt-dlp stream -> yt-dlp
 //! download), yt-dlp discovery/search/quality tiers, and the download
-//! manager. The originals are untouched in `D:\Moodify\rust\`.
+//! manager.
 
 pub mod downloads;
 pub mod resolver;

@@ -1,0 +1,45 @@
+name: CI
+
+# Tests on Windows and Linux. Runs for every push/PR, and is called by the
+# release workflow so nothing ships without passing.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      # Manual clone: this is a SHA-256 object-format repository, which
+      # actions/checkout fails to fetch.
+      - name: Checkout
+        shell: bash
+        env:
+          REF: ${{ github.ref }}
+          REPO_URL: https://github.com/${{ github.repository }}.git
+        run: |
+          git clone --depth 1 "$REPO_URL" .
+          git fetch --depth 1 origin "$REF"
+          git checkout --detach FETCH_HEAD
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libvulkan-dev libssl-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --workspace --locked

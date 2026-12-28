@@ -60,9 +60,26 @@ fn fill_at(line: &lyrics::LyricLine, now: u64, length: u64) -> impl Fn(usize) ->
 }
 
 impl Desk {
+    /// Asks for the next frame of a line that fills up while it is sung.
+    fn next_fill(&self, ctx: &mut Context) {
+        // The player here moves on in steps. A frame right after each one
+        // shows all there is, and any other would look the same.
+        if self.v.connect_remote.is_empty() {
+            if let Some(waker) = ctx.waker() {
+                if !self.player.on_change(&self.local, move || waker.wake()) {
+                    ctx.request_repaint()
+                }
+                return;
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(if self.extra.eco { 33 } else { 16 }))
+    }
+
     pub fn verse(&mut self, ui: &mut Ui, a: Rect, song: &Track, pos: u64, big: bool, old: bool) {
-        let key = Route::Lyrics(song.uri.clone());
-        if !old && song.uri.starts_with("spotify:track:") {
+        let key = Route::lyrics(song);
+        // Stations have no lyrics to look up.
+        let song_lyrics = !song.uri.starts_with("moodify:radio:");
+        if !old && song_lyrics {
             self.ensure(&key)
         }
         let page = self.pages.get(&key).cloned();
@@ -75,7 +92,7 @@ impl Desk {
                 return;
             }
             center(ui, a, "Lyrics unavailable", 21., Weight::Bold, WHITE);
-            if song.uri.starts_with("spotify:track:")
+            if song_lyrics
                 && pill(
                     ui,
                     "retry",
@@ -247,9 +264,7 @@ impl Desk {
                                 && self.audio.is_playing()
                                 && now.saturating_sub(line.start_ms) < length
                             {
-                                ui.ctx.request_repaint_after(Duration::from_millis(
-                                    if self.extra.eco { 33 } else { 16 },
-                                ))
+                                self.next_fill(ui.ctx)
                             }
                         } else {
                             let color = shade.lerp(WHITE, lit.max(h * 0.50));

@@ -583,7 +583,11 @@ pub trait LyricsProvider: Send + Sync {
     async fn fetch(&self, query: &LyricsQuery) -> Option<LyricsHit>;
 }
 
-pub const USER_AGENT: &str = "MusicPlayer/0.2 (https://github.com/MusicPlayer)";
+pub const USER_AGENT: &str = concat!(
+    "Moodify/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/Novencry/Moodify-Music-Streaming-plaform-Rust)"
+);
 
 fn pct_encode(segment: &str) -> String {
     let mut out = String::new();

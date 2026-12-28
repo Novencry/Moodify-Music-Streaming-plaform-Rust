@@ -18,3 +18,16 @@ FearLink changes
 
 Run `npm --workspace app run test:ui` from the FearLink root after updating.
 
+Moodify changes
+
+- `gpu/mod.rs` and `app.rs` do work only for what looks different. A frame
+  that equals the last one is neither drawn nor shown, buffers receive only
+  the blocks that changed, and glass under moving light keeps its backdrop.
+- `covered.rs` (Windows) draws four times a second while other windows hide
+  this one completely. `RUST_GLASS_DRAW_COVERED=1` turns that off, for
+  example to record a hidden window.
+- `hash.rs` is a quicker hash for ids, layouts and glyphs, which are looked
+  up in every frame.
+
+Run `cargo test --lib` in this folder after updating.
+

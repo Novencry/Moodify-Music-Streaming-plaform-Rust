@@ -3,9 +3,12 @@
 pub mod eq;
 pub mod ffmpeg;
 pub mod flac;
+mod limit;
 pub mod local;
 pub mod ogg;
+mod pitch;
 pub mod playback;
+mod resample;
 mod spectrum;
 pub use spectrum::Spectrum;
 

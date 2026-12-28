@@ -408,7 +408,7 @@ mod linux {
                             Vec::new()
                         };
                         state.album = song.album.as_ref().map(|x| x.name.clone());
-                        state.art_url = song.art.pick(640).filter(|u| !u.is_empty());
+                        state.art_url = song.art.pick_remote(640).filter(|u| !u.is_empty());
                         state.duration_ms = song.duration_ms;
                     } else {
                         state.title.clear();
@@ -419,7 +419,7 @@ mod linux {
                     }
                     changed.push("Metadata");
                 } else if let Some(song) = &a.now_playing {
-                    let art_url = song.art.pick(640).filter(|u| !u.is_empty());
+                    let art_url = song.art.pick_remote(640).filter(|u| !u.is_empty());
                     if state.duration_ms != song.duration_ms || state.art_url != art_url {
                         state.duration_ms = song.duration_ms;
                         state.art_url = art_url;
@@ -1396,7 +1396,7 @@ impl Media {
             // background and apply on a later sync (below).
             self.thumb_applied = false;
             self.art_path = None;
-            if let Some(art_url) = song.art.pick(300) {
+            if let Some(art_url) = song.art.pick_remote(300) {
                 let dest = art_cache_path(&song.uri, &art_url);
                 if dest.is_file() {
                     if apply_thumbnail(&d, &dest).is_ok() {

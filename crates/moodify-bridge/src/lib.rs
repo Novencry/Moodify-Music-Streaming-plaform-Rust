@@ -191,7 +191,7 @@ pub fn to_moodify_track(t: &Track) -> MoodifyTrack {
         },
         album: t.album.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
         duration_sec: (t.duration_ms / 1000) as i32,
-        artwork_url: t.art.pick(300).unwrap_or_default(),
+        artwork_url: t.art.pick_remote(300).unwrap_or_default(),
         explicit_flag: t.explicit,
         ..Default::default()
     };
@@ -640,11 +640,22 @@ pub fn is_library_uri(uri: &str) -> bool {
         || uri.starts_with("moodify:smart:")
 }
 
-/// Directory downloaded albums/playlists are saved into (decrypted
-/// audio files, registered in the local-files registry by the
+/// Directory downloaded songs are saved into (audio files, registered in the local-files registry by the
 /// download job in the app crate).
 pub fn downloads_dir() -> std::path::PathBuf {
     moodify_spotify::user_data::data_dir().join("downloads")
+}
+
+/// True for files inside [`downloads_dir`], ignoring case where the file
+/// system does.
+pub fn is_download(path: &std::path::Path) -> bool {
+    let dir = downloads_dir();
+    if cfg!(any(windows, target_os = "macos")) {
+        let lower = |p: &std::path::Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        lower(path).starts_with(lower(&dir))
+    } else {
+        path.starts_with(dir)
+    }
 }
 
 /// Resolves a `moodify:lib:/smart:/liked` URI to a standard
@@ -699,22 +710,149 @@ pub fn library_playlist_page(uri: &str) -> Option<PlaylistPage> {
     })
 }
 
-/// Embedded cover art of a local MP3/FLAC file, re-encoded as PNG
+/// Cover art stored inside a local audio file, as encoded image bytes.
+pub fn embedded_cover(path: &std::path::Path) -> Option<Vec<u8>> {
+    moodify_clients::tags::read_cover(path)
+}
+
+/// Cover for a local file: the embedded one or, for downloaded songs without
+/// one, artwork found by artist and title. Found covers are cached beside the
+/// app's data; the audio file is never changed. Other local files are not
+/// looked up, so their names stay on this device. Blocking.
+pub fn local_cover(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::collections::HashSet;
+    use std::hash::{Hash, Hasher};
+    use std::sync::Mutex;
+    // Songs without a match are only looked up once per run.
+    static MISSES: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+
+    if let Some(cover) = embedded_cover(path) {
+        return Some(cover);
+    }
+    if !is_download(path) {
+        return None;
+    }
+    let (artist, title) = path.file_stem()?.to_str()?.split_once(" - ")?;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (artist, title).hash(&mut hash);
+    let cached = moodify_spotify::user_data::data_dir()
+        .join("covers")
+        .join(format!("{:016x}.jpg", hash.finish()));
+    if let Ok(bytes) = std::fs::read(&cached) {
+        return Some(bytes);
+    }
+    let missed = |add: bool| {
+        let mut misses = MISSES.lock().unwrap_or_else(|e| e.into_inner());
+        let misses = misses.get_or_insert_with(HashSet::new);
+        if add {
+            misses.insert(path.to_path_buf())
+        } else {
+            misses.contains(path)
+        }
+    };
+    if missed(false) {
+        return None;
+    }
+    let Some(cover) = find_cover(artist, title) else {
+        missed(true);
+        return None;
+    };
+    if std::fs::create_dir_all(cached.parent()?).is_ok() {
+        let tmp = cached.with_extension("tmp");
+        if std::fs::write(&tmp, &cover).is_ok() {
+            let _ = std::fs::rename(&tmp, &cached);
+        }
+    }
+    Some(cover)
+}
+
+/// Lowercase letters and digits only, without "(feat. …)" or "- Remastered".
+fn cover_key(s: &str) -> String {
+    let end = ["(", "[", " - ", "- "]
+        .iter()
+        .filter_map(|m| s.find(m).filter(|i| *i > 0))
+        .min()
+        .unwrap_or(s.len());
+    s[..end]
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn find_cover(artists: &str, title: &str) -> Option<Vec<u8>> {
+    let lead = artists.split(", ").next()?;
+    let short = title.split(['(', '[']).next().unwrap_or(title).trim();
+    let short = if short.is_empty() { title } else { short };
+    let url = search_deezer(&format!("{lead} {short}"), 5)
+        .into_iter()
+        .find(|t| same_song(lead, title, t))?
+        .art
+        .pick_remote(640)?;
+    square_jpeg(&image::load_from_memory(&blocking_get_bytes(&url)?).ok()?)
+}
+
+/// A wrong cover is worse than none, so title and lead artist must agree.
+fn same_song(lead: &str, title: &str, found: &Track) -> bool {
+    let (want, got) = (cover_key(title), cover_key(&found.title));
+    let (lead, artist) = (cover_key(lead), cover_key(&found.artist_names));
+    !want.is_empty()
+        && !lead.is_empty()
+        && !artist.is_empty()
+        && want == got
+        && (artist.contains(&lead) || lead.contains(&artist))
+}
+
+/// A square JPEG cover for a downloaded song: its own artwork when it has
+/// some, otherwise the thumbnail of the YouTube video it came from.
+fn download_cover(track: &Track, video_id: &str) -> Option<Vec<u8>> {
+    let own = track
+        .art
+        .pick_remote(640)
+        .filter(|u| !u.contains("ytimg.com"));
+    let thumbs = ["maxresdefault", "hqdefault"]
+        .iter()
+        .filter(|_| is_youtube_id(video_id))
+        .map(|size| format!("https://i.ytimg.com/vi/{video_id}/{size}.jpg"));
+    let image = own
+        .into_iter()
+        .chain(thumbs)
+        .find_map(|url| image::load_from_memory(&blocking_get_bytes(&url)?).ok())?;
+    square_jpeg(&image)
+}
+
+fn square_jpeg(image: &image::DynamicImage) -> Option<Vec<u8>> {
+    let (w, h) = (image.width(), image.height());
+    // YouTube's 4:3 thumbnails have black bars above and below the picture.
+    let visible = if w * 3 == h * 4 { w * 9 / 16 } else { h };
+    let side = w.min(visible);
+    let square = image.crop_imm((w - side) / 2, (h - side) / 2, side, side);
+    let square = if side > 640 {
+        square.thumbnail_exact(640, 640)
+    } else {
+        square
+    };
+    let mut out = std::io::Cursor::new(Vec::new());
+    square
+        .to_rgb8()
+        .write_to(&mut out, image::ImageFormat::Jpeg)
+        .ok()?;
+    Some(out.into_inner())
+}
+
+/// Embedded cover art of a local audio file, re-encoded as PNG
 /// bytes (raw bytes returned when decoding fails). Used for the
 /// Windows SMTC thumbnail for local files, which have no art URL.
 pub fn embedded_cover_png(path: &std::path::Path) -> Option<Vec<u8>> {
-    let tags = moodify_clients::tags::read_audio_tags(path).ok()?;
-    if tags.cover_image.is_empty() {
-        return None;
-    }
-    match image::load_from_memory(&tags.cover_image) {
+    let cover = local_cover(path)?;
+    match image::load_from_memory(&cover) {
         Ok(img) => {
             let mut buf = Vec::new();
             let mut cursor = std::io::Cursor::new(&mut buf);
             img.write_to(&mut cursor, image::ImageFormat::Png).ok()?;
             Some(buf)
         }
-        Err(_) => Some(tags.cover_image),
+        Err(_) => Some(cover),
     }
 }
 
@@ -727,6 +865,8 @@ fn blocking_get_bytes(url: &str) -> Option<Vec<u8>> {
         .get(url)
         .header("User-Agent", "Moodify/1.0")
         .send()
+        .ok()?
+        .error_for_status()
         .ok()?
         .bytes()
         .ok()
@@ -896,9 +1036,225 @@ pub fn resolve_to_path(track: &Track) -> Result<PathBuf, String> {
     }
 }
 
+/// The file [`resolve_to_path`] would return, if it is on this device already.
+/// Quick: never goes online.
+pub fn file_on_disk(track: &Track) -> Option<PathBuf> {
+    resolver().on_disk(&to_moodify_track(track))
+}
+
+/// True for songs [`download`] can save: not live radio, and not files that
+/// are already on this device.
+pub fn downloadable(uri: &str) -> bool {
+    ["moodify:yt:", "moodify:search:", "moodify:spotify:"]
+        .iter()
+        .any(|p| uri.starts_with(p))
+}
+
+/// The same song from YouTube, for a Spotify song that can't be played or
+/// saved because Spotify isn't connected or refused it. `None` for anything
+/// that can't be matched by name, such as podcast episodes.
+pub fn youtube_version(track: &Track) -> Option<Track> {
+    let id = track.uri.strip_prefix("spotify:track:")?;
+    if track.title.trim().is_empty() {
+        return None;
+    }
+    Some(Track {
+        uri: format!("moodify:spotify:{id}"),
+        ..track.clone()
+    })
+}
+
+/// Saves `track` as `<dir>/<stem>.<ext>` in a format the player can decode
+/// and returns the file. An existing file is kept. `progress` receives the
+/// percent complete and cancels the download by returning `false`.
+/// Blocking, like [`resolve_to_path`].
+pub fn download(
+    track: &Track,
+    dir: &std::path::Path,
+    stem: &str,
+    progress: &mut dyn FnMut(f32) -> bool,
+) -> Result<PathBuf, String> {
+    if !downloadable(&track.uri) {
+        return Err("this source can't be downloaded".into());
+    }
+    let exts = moodify_spotify::local_files::AUDIO_EXTS;
+    // Not `with_extension`: song names may contain dots.
+    let file = |ext: &str| dir.join(format!("{stem}.{ext}"));
+    if let Some(found) = exts.iter().map(|e| file(e)).find(|p| p.is_file()) {
+        return Ok(found);
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let src = resolver()
+        .download_for_cache_with(&to_moodify_track(track), progress)
+        .map_err(|e| e.to_string())?;
+    let ext = src
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let playable = exts.contains(&ext.as_str());
+    let dest = file(if playable { &ext } else { "m4a" });
+    // Written under another name first, so a partial file is never listed.
+    let tmp = file("partial");
+    let written = if playable {
+        std::fs::copy(&src, &tmp).map(drop).map_err(|e| e.to_string())
+    } else {
+        moodify_audio::ytdlp::find_ffmpeg()
+            .ok_or_else(|| "ffmpeg is missing".to_string())
+            .and_then(|exe| {
+                moodify_audio::ytdlp::convert_to_m4a(&exe, &src, &tmp).map_err(|e| e.to_string())
+            })
+    };
+    if written.is_ok() {
+        // The song matters more than its cover, so failures here are ignored.
+        // Tagged on a copy: a failed write must not damage the audio.
+        let video_id = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(moodify_audio::ytdlp::cache_id_for_file_name)
+            .unwrap_or_default();
+        let tagged = file("tagged");
+        let artist = Some(track.artist_names.as_str())
+            .filter(|a| *a != "Unknown artist")
+            .unwrap_or_default();
+        let ok = std::fs::copy(&tmp, &tagged).is_ok()
+            && moodify_clients::tags::tag_download(
+                &tagged,
+                &track.title,
+                artist,
+                download_cover(track, video_id).unwrap_or_default(),
+            )
+            .is_ok()
+            && std::fs::rename(&tagged, &tmp).is_ok();
+        if !ok {
+            let _ = std::fs::remove_file(&tagged);
+        }
+    }
+    written
+        .and_then(|()| std::fs::rename(&tmp, &dest).map_err(|e| e.to_string()))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
+    Ok(dest)
+}
+
 #[cfg(test)]
 mod tests {
+    /// Real network check: `YTDLP_PATH` or an installed yt-dlp, plus ffmpeg.
+    #[test]
+    #[ignore = "downloads a short public video from YouTube"]
+    fn live_download() {
+        let dir = std::env::temp_dir().join(format!("moodify-live-dl-{}", std::process::id()));
+        let track = track_for_uri("moodify:yt:jNQXAC9IVRw");
+        let mut seen = Vec::new();
+        let file = download(&track, &dir, "A. Test", &mut |p| {
+            seen.push(p);
+            true
+        })
+        .unwrap();
+        assert_eq!(file, dir.join("A. Test.m4a"));
+        let files = moodify_spotify::local_files::scan_and_register(&[dir.clone()]).unwrap();
+        assert!(files.iter().any(|f| f.path == file && f.duration_ms > 15_000));
+        eprintln!("saved {} bytes, progress {seen:?}", file.metadata().unwrap().len());
+        let cover = image::load_from_memory(&embedded_cover(&file).expect("cover")).unwrap();
+        assert_eq!((cover.width(), cover.height()), (270, 270));
+        // WebM/Opus must end up in a format the player can decode.
+        let ffmpeg = moodify_audio::ytdlp::find_ffmpeg().unwrap();
+        let webm = dir.join("x.webm");
+        assert!(std::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-i"]).arg(&file).args(["-c:a", "libopus"]).arg(&webm)
+            .status().unwrap().success());
+        let converted = dir.join("x.m4a");
+        moodify_audio::ytdlp::convert_to_m4a(&ffmpeg, &webm, &converted).unwrap();
+        let files = moodify_spotify::local_files::scan_and_register(&[dir.clone()]).unwrap();
+        assert!(files.iter().any(|f| f.path == converted && f.duration_ms > 15_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cover_lookup_needs_the_same_song() {
+        let found = |artist: &str, title: &str| Track {
+            title: title.into(),
+            artist_names: artist.into(),
+            ..Default::default()
+        };
+        assert!(same_song("Mario", "I Choose You", &found("Mario", "I Choose You")));
+        assert!(same_song("Fat Joe", "What's Luv- (feat. Ashanti)", &found("Fat Joe", "What's Luv? (feat. Ashanti)")));
+        assert!(!same_song("Mario", "I Choose You", &found("Mario", "Let Me Love You")));
+        assert!(!same_song("Mario", "I Choose You", &found("Karaoke Band", "I Choose You")));
+    }
+
+    #[test]
+    #[ignore = "looks up covers online for the names in MOODIFY_COVER_NAMES"]
+    fn live_cover_lookup() {
+        let names = std::fs::read_to_string(std::env::var("MOODIFY_COVER_NAMES").unwrap()).unwrap();
+        let names: Vec<&str> = names.lines().collect();
+        let missing: Vec<&str> = std::thread::scope(|s| {
+            let jobs: Vec<_> = names
+                .chunks(names.len().div_ceil(5).max(1))
+                .map(|part| {
+                    s.spawn(move || {
+                        part.iter()
+                            .copied()
+                            .filter(|n| {
+                                n.split_once(" - ").and_then(|(a, t)| find_cover(a, t)).is_none()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
+        });
+        eprintln!("{} of {} found; missing: {missing:#?}", names.len() - missing.len(), names.len());
+    }
+
+    #[test]
+    fn downloads_are_recognised() {
+        let dir = downloads_dir();
+        assert!(is_download(&dir.join("mix").join("a.flac")));
+        assert!(!is_download(&dir.with_file_name("other").join("a.flac")));
+        #[cfg(windows)]
+        assert!(is_download(&PathBuf::from(
+            dir.join("a.flac").to_string_lossy().to_uppercase()
+        )));
+    }
+
+    #[test]
+    fn covers_are_cropped_square() {
+        for (w, h, side) in [(1280, 720, 640), (480, 360, 270), (300, 300, 300)] {
+            let jpeg = square_jpeg(&image::DynamicImage::new_rgb8(w, h)).unwrap();
+            let img = image::load_from_memory(&jpeg).unwrap();
+            assert_eq!((img.width(), img.height()), (side, side));
+        }
+    }
+
+    #[test]
+    fn only_fetchable_sources_are_downloadable() {
+        assert!(downloadable("moodify:yt:jNQXAC9IVRw"));
+        assert!(downloadable("moodify:search:artist%20song"));
+        for uri in ["moodify:radio:http%3A%2F%2Fx", "moodify:local:C:/a.mp3", "spotify:track:abc"] {
+            assert!(!downloadable(uri));
+        }
+    }
+
     use super::*;
+
+    #[test]
+    fn spotify_songs_have_a_youtube_version() {
+        let song = Track {
+            uri: "spotify:track:4uLU6hMCjMI75M1A2tKUQC".into(),
+            title: "Never Gonna Give You Up".into(),
+            artist_names: "Rick Astley".into(),
+            duration_ms: 213_000,
+            ..Default::default()
+        };
+        let found = youtube_version(&song).unwrap();
+        assert!(downloadable(&found.uri));
+        assert_eq!((&found.title, found.duration_ms), (&song.title, song.duration_ms));
+        for uri in ["spotify:episode:4uLU6hMCjMI75M1A2tKUQC", "moodify:yt:dQw4w9WgXcQ"] {
+            assert!(youtube_version(&Track { uri: uri.into(), ..song.clone() }).is_none());
+        }
+        assert!(youtube_version(&track_for_uri(&song.uri)).is_none());
+    }
 
     fn moodify_yt() -> MoodifyTrack {
         MoodifyTrack {

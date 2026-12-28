@@ -172,6 +172,7 @@ enum Do {
     OpenUrl(String),
     Next(Menu),
     PlayTrack,
+    Download,
     Queue(bool),
     Edit(String),
     Pin(String, bool),
@@ -282,6 +283,11 @@ impl Desk {
                         "Add to queue",
                         Do::Queue(false),
                     ));
+                }
+                if moodify_bridge::downloadable(&track.uri)
+                    || (self.jobs.guest && moodify_bridge::youtube_version(&track).is_some())
+                {
+                    list.push(Entry::new(Icon::Download, "Download", Do::Download));
                 }
                 let sleep = Entry::submenu(Icon::Clock, "Sleep timer", SubKind::Sleep)
                     .divider();
@@ -1222,6 +1228,11 @@ impl Desk {
                         } else {
                             self.single(&t)
                         }
+                    }
+                }
+                Do::Download => {
+                    if let Song(t, _) = m {
+                        self.download(ctx, "Songs", std::slice::from_ref(&*t))
                     }
                 }
                 Do::Queue(next) => {

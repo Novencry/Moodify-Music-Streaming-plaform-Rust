@@ -42,6 +42,8 @@ pub mod color;
 pub mod context;
 pub mod geometry;
 pub(crate) mod gpu;
+mod hash;
+mod covered;
 mod raster;
 pub mod headless;
 pub mod icon;

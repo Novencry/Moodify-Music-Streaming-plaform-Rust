@@ -90,7 +90,14 @@ fn write_session(session: &StoredSession) -> Result<(), SpotifyError> {
     }
     let data = serde_json::to_vec_pretty(session)?;
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, data)?;
+    // Holds a refresh token: readable by this user only. Windows gets that
+    // from the ACL on %LOCALAPPDATA%.
+    let _ = fs::remove_file(&tmp);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(&mut options.open(&tmp)?, &data)?;
     fs::rename(&tmp, &path)?;
     Ok(())
 }

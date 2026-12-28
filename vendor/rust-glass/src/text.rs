@@ -2,7 +2,6 @@
 //! cosmic-text. Layouts are cached, so laying out the same text every frame
 //! is cheap.
 
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -12,6 +11,7 @@ use cosmic_text::{
 };
 
 use crate::geometry::{Vec2, vec2};
+use crate::hash::QuickMap;
 use crate::icon::Icon;
 
 pub(crate) const ATLAS_SIZE: u32 = 2048;
@@ -225,10 +225,10 @@ pub struct TextEngine {
     swash: SwashCache,
     buffer: Buffer,
     /// Layouts by key, with the frame and time they were last used.
-    layouts: HashMap<u64, (Rc<TextLayout>, u64, f64)>,
+    layouts: QuickMap<u64, (Rc<TextLayout>, u64, f64)>,
     retention: f64,
     time: f64,
-    atlas: HashMap<Key, Option<AtlasEntry>>,
+    atlas: QuickMap<Key, Option<AtlasEntry>>,
     shelf: Shelf,
     sprite_shelf: Shelf,
     pub(crate) uploads: Vec<AtlasUpload>,
@@ -290,8 +290,8 @@ impl TextEngine {
             fonts,
             swash: SwashCache::new(),
             buffer,
-            layouts: HashMap::new(),
-            atlas: HashMap::new(),
+            layouts: QuickMap::default(),
+            atlas: QuickMap::default(),
             shelf: Shelf::new(ATLAS_SIZE),
             sprite_shelf: Shelf::new(SPRITE_ATLAS_SIZE),
             uploads: Vec::new(),

@@ -65,6 +65,42 @@ pub fn read_audio_tags(path: impl AsRef<Path>) -> Result<AudioTags, String> {
     Ok(out)
 }
 
+/// Adds title, artist and a JPEG cover to a freshly downloaded file of any
+/// format lofty can write (unlike the MP3/FLAC tag editor, also M4A).
+/// `path` is modified in place, so pass a temporary file.
+pub fn tag_download(path: &Path, title: &str, artist: &str, cover: Vec<u8>) -> Result<(), String> {
+    let mut tagged = lofty::probe::Probe::open(path)
+        .and_then(|p| p.guess_file_type().map_err(Into::into))
+        .and_then(|p| p.read())
+        .map_err(|e| e.to_string())?;
+    if tagged.primary_tag().is_none() {
+        tagged.insert_tag(lofty::tag::Tag::new(tagged.primary_tag_type()));
+    }
+    let tag = tagged.primary_tag_mut().ok_or("no writable tag")?;
+    tag.set_title(title.to_owned());
+    if !artist.is_empty() {
+        tag.set_artist(artist.to_owned());
+    }
+    if !cover.is_empty() {
+        tag.push_picture(lofty::picture::Picture::new_unchecked(
+            lofty::picture::PictureType::CoverFront,
+            Some(lofty::picture::MimeType::Jpeg),
+            None,
+            cover,
+        ));
+    }
+    tagged
+        .save_to_path(path, lofty::config::WriteOptions::default())
+        .map_err(|e| e.to_string())
+}
+
+/// The first picture embedded in an audio file, in any format lofty reads.
+pub fn read_cover(path: &Path) -> Option<Vec<u8>> {
+    let tagged = lofty::read_from_path(path).ok()?;
+    let picture = tagged.tags().iter().find_map(|t| t.pictures().first())?;
+    Some(picture.data().to_vec())
+}
+
 fn sniff_mime(data: &[u8]) -> &'static str {
     if data.len() >= 4 && &data[..4] == b"\x89PNG" {
         "image/png"

@@ -71,9 +71,8 @@ impl AudioCache {
         Some((format, file))
     }
 
-    /// Path of the decrypted cached file, if present. Used by the
-    /// combined app's ffmpeg loudnorm/pitch decode path, which needs a
-    /// filesystem path rather than an open handle.
+    /// Path of the decrypted cached file, if present, for decoders that need
+    /// a path instead of an open handle.
     pub fn path_for_uri(&self, uri: &str) -> Option<PathBuf> {
         let path = self.data_path(uri);
         path.is_file().then_some(path)

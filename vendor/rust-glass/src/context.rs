@@ -9,6 +9,7 @@ use crate::accessibility::{Access, Action, LayerInfo, Node, Role};
 use crate::animation::{Spring, Spring2d, SpringRect, Tuning};
 use crate::color::Color;
 use crate::geometry::{Rect, Vec2, vec2};
+use crate::hash::{Quick, QuickMap};
 use crate::input::{Event, Input, Key};
 use crate::material::Glass;
 use crate::paint::{ImageId, Paint, Painter};
@@ -27,13 +28,13 @@ pub struct Id(pub u64);
 impl Id {
     /// Creates an id from any hashable value.
     pub fn new(source: impl Hash) -> Self {
-        let mut h = std::hash::DefaultHasher::new();
+        let mut h = Quick::default();
         source.hash(&mut h);
         Id(h.finish())
     }
     /// Derives a child id, for a part of this widget.
     pub fn with(self, source: impl Hash) -> Self {
-        let mut h = std::hash::DefaultHasher::new();
+        let mut h = Quick::default();
         self.0.hash(&mut h);
         source.hash(&mut h);
         Id(h.finish())
@@ -95,6 +96,8 @@ pub enum Cursor {
     ResizeHorizontal,
     /// The widget is disabled.
     NotAllowed,
+    /// No cursor, for fullscreen views nobody is touching.
+    Hidden,
 }
 
 /// What happened to a widget this frame.
@@ -266,8 +269,11 @@ pub struct Context {
     /// Seconds since the app started.
     pub time: f64,
     /// Seconds since the last frame, at most 1/24 so an idle gap does not
-    /// turn into one big animation step.
+    /// turn into one big animation step. A little more while nobody can see
+    /// the window.
     pub dt: f32,
+    /// The most `dt` can be.
+    pub(crate) longest_step: f32,
     /// Number of the current frame.
     pub frame: u64,
     /// The window, in points. Its top left corner is `(0, 0)`.
@@ -291,7 +297,7 @@ pub struct Context {
     pub ime_area: Option<Rect>,
     next_image: u32,
     /// State by id: the value, and the frame and time it was last used.
-    states: HashMap<(Id, TypeId), Stored>,
+    states: QuickMap<(Id, TypeId), Stored>,
     retention: f64,
     hidden: u32,
     repaint_at: Option<f64>,
@@ -356,6 +362,9 @@ impl Default for Context {
 }
 
 impl Context {
+    /// The longest animation step of a window that can be seen, in seconds.
+    pub(crate) const LONGEST_STEP: f32 = 1.0 / 24.0;
+
     /// Creates the state of a window with the default theme.
     pub fn new() -> Self {
         Self {
@@ -365,6 +374,7 @@ impl Context {
             text: TextEngine::new(),
             time: 0.0,
             dt: 0.0,
+            longest_step: Self::LONGEST_STEP,
             frame: 0,
             screen: Rect::default(),
             pixels_per_point: 1.0,
@@ -376,7 +386,7 @@ impl Context {
             removed_images: Vec::new(),
             ime_area: None,
             next_image: 1,
-            states: HashMap::new(),
+            states: QuickMap::default(),
             retention: 300.0,
             hidden: 0,
             repaint_at: None,
@@ -416,7 +426,7 @@ impl Context {
     /// [`Headless`](crate::headless::Headless) call it for you.
     pub fn begin_frame(&mut self, size: Vec2, ppp: f32, time: f64, events: &[Event]) {
         // A long idle gap must not turn into one huge animation step.
-        self.dt = ((time - self.time) as f32).clamp(0.0, 1.0 / 24.0);
+        self.dt = ((time - self.time) as f32).clamp(0.0, self.longest_step);
         self.time = time;
         self.frame += 1;
         self.pixels_per_point = ppp;
@@ -513,6 +523,11 @@ impl Context {
         // movement while scrolling.
         let mut target = self.tilt.x + self.scroll_energy * 0.22;
         self.scroll_energy *= (-self.dt * 9.0).exp();
+        // The rest of it turns the light by less than anyone can see, but
+        // every turn draws all glass again.
+        if self.scroll_energy.abs() < 0.004 {
+            self.scroll_energy = 0.0;
+        }
         if self.theme.reduce_motion {
             target = 0.0;
         }
@@ -720,15 +735,26 @@ impl Context {
         }
     }
 
+    /// The state stored for `id`, made if there is none.
+    fn state<T: Default + 'static>(&mut self, id: Id) -> &mut T {
+        let (f, now) = (self.frame, self.time);
+        let (b, used, at) = self
+            .states
+            .entry((id, TypeId::of::<T>()))
+            .or_insert_with(|| (Box::new(T::default()), f, now));
+        (*used, *at) = (f, now);
+        b.downcast_mut().expect("the key holds the type")
+    }
+
     /// Moves a value stored under `id` towards `target` on a spring and returns
     /// it. Keeps asking for frames until it arrives.
     pub fn animate(&mut self, id: Id, target: f32, tuning: Tuning) -> f32 {
-        let mut s: Spring = self.get(id);
-        if s.step(target, self.tuning(tuning), self.dt) {
-            self.repaint = true;
-        }
-        self.set(id, s);
-        s.value
+        let (tuning, dt) = (self.tuning(tuning), self.dt);
+        let s: &mut Spring = self.state(id);
+        let moving = s.step(target, tuning, dt);
+        let value = s.value;
+        self.repaint |= moving;
+        value
     }
     /// Like [`Self::animate`], towards 1 when `on` and 0 when off.
     pub fn animate_bool(&mut self, id: Id, on: bool, tuning: Tuning) -> f32 {
@@ -737,11 +763,11 @@ impl Context {
     /// Like [`Self::animate`], for a point. Returns the spring, so you can read
     /// its velocity too.
     pub fn animate_vec2(&mut self, id: Id, target: Vec2, tuning: Tuning) -> Spring2d {
-        let mut s: Spring2d = self.get(id);
-        if s.step(target, self.tuning(tuning), self.dt) {
-            self.repaint = true;
-        }
-        self.set(id, s);
+        let (tuning, dt) = (self.tuning(tuning), self.dt);
+        let s: &mut Spring2d = self.state(id);
+        let moving = s.step(target, tuning, dt);
+        let s = *s;
+        self.repaint |= moving;
         s
     }
 
@@ -1391,6 +1417,21 @@ mod tests {
         run(&mut c, &[Event::PointerDown]);
         run(&mut c, &[Event::PointerUp]);
         assert_eq!(got, (false, true));
+    }
+
+    #[test]
+    fn the_light_turns_while_scrolling_and_then_rests() {
+        let mut c = Context::new();
+        frame(&mut c, &[], |c| c.add_scroll_energy(1.0));
+        let turned: Vec<f32> = (0..120)
+            .map(|_| {
+                frame(&mut c, &[], |_| {});
+                c.paint.data.light[0]
+            })
+            .collect();
+        assert!(turned.iter().any(|x| *x > 0.05));
+        // Two seconds are enough, and at rest it no longer changes at all.
+        assert!(turned[90..].iter().all(|x| *x == 0.0), "{:?}", &turned[90..]);
     }
 
     #[test]

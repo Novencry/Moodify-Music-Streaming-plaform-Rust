@@ -867,6 +867,15 @@ impl Art {
             )
         }
     }
+    /// The blurred version of a cover, once it has loaded.
+    pub fn blurred(&mut self, art: &ImageSet, frame: u64) -> Option<ImageId> {
+        art.sources.iter().find_map(|s| {
+            self.images.get_mut(&s.url).map(|e| {
+                e.seen = frame;
+                e.blur
+            })
+        })
+    }
     pub fn color(&self, art: &ImageSet) -> Option<u32> {
         art.sources
             .iter()
@@ -1145,6 +1154,16 @@ mod tests {
         let mut ctx = Context::new();
         art.insert(&mut ctx, "avatar".into(), Some((1, 1, vec![0; 4], 0, vec![0; 80 * 80 * 4])));
         assert!(!art.reserve("avatar", 1., true));
+    }
+
+    #[test]
+    fn webp_covers_can_be_read() {
+        // YouTube serves search covers as WebP.
+        let mut file = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 20, 20, 255]))
+            .write_to(&mut file, image::ImageFormat::WebP)
+            .unwrap();
+        assert_eq!(image::load_from_memory(file.get_ref()).unwrap().width(), 2);
     }
 
     #[test]

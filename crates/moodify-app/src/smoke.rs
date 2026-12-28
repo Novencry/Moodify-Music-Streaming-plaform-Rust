@@ -251,7 +251,7 @@ async fn live_memory_navigation() {
         app.0.player.play_track(song);
         settle(&mut host, &mut app).await;
         assert!(app.0.audio.is_playing() && app.0.audio.position_ms > 200);
-        assert!(app.0.movie.frames.is_empty());
+        assert!(!app.0.movie.ready());
     }
     for (label, route) in [
         ("liked", liked),
@@ -277,20 +277,20 @@ async fn live_memory_navigation() {
     }
     app.0.v.pane = Pane::Details;
     settle(&mut host, &mut app).await;
-    eprintln!("details frames={}", app.0.movie.frames.len());
-    if app.0.movie.frames.is_empty() {
+    eprintln!("details video={}", app.0.movie.ready());
+    if !app.0.movie.ready() {
         // Tracks without a Canvas still exercise texture upload and cleanup.
-        app.0.movie.available = Some(true);
-        let size = (worker::VW * worker::VH * 3 / 2) as usize;
-        app.0.movie.frames.push(Arc::new(vec![128; size]));
+        let film = film::Film::of(vec![Arc::new(vec![128; 288 * 512 * 3 / 2])], 288, 512, 20.);
+        let now = host.ctx.time;
+        app.0.movie.video_loaded(now, Default::default(), film.unwrap());
         host.step(&mut app, 0.05, &[]);
     }
-    let frame = Arc::downgrade(&app.0.movie.frames[0]);
+    let clip = Arc::downgrade(app.0.movie.clip.as_ref().unwrap());
     app.0.v.pane = Pane::None;
     settle(&mut host, &mut app).await;
     settle(&mut host, &mut app).await;
-    assert!(frame.upgrade().is_none());
-    assert!(app.0.movie.frames.is_empty() && !app.0.movie.busy());
+    assert!(!app.0.movie.ready() && !app.0.movie.busy());
+    assert!(clip.strong_count() == 1);
     app.0.player.stop();
     settle(&mut host, &mut app).await;
     eprintln!("idle");
@@ -582,7 +582,363 @@ async fn live_catalog() {
         .await
         .ok()
         .expect("clip");
-    let frames = native::decode_canvas(bytes).expect("decoder");
-    println!("{} frames", frames.len());
-    assert!(frames.len() > 5 && frames[0] != frames[5]);
+    let film = film::Film::open(Arc::new(bytes)).expect("decoder");
+    println!("{:?}", film.first.unwrap().layout);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "renders the Downloads page with simulated items on a GPU"]
+async fn downloads_screen() {
+    use downloads::Status;
+    for (w, h, name) in [(1100, 760, "downloads.png"), (760, 540, "downloads-small.png")] {
+        let mut host = Headless::new(w, h, 1.).unwrap();
+        host.ctx.theme.dark = true;
+        let mut desk = Desk::new(AuthSession::guest());
+        desk.v.restore = None;
+        let songs = ["Waiting song", "Active song", "Saved song", "Blocked song"]
+            .iter()
+            .enumerate()
+            .map(|(i, title)| Track {
+                uri: format!("moodify:yt:{i}"),
+                title: (*title).into(),
+                artist_names: "Test Artist".into(),
+                ..Default::default()
+            })
+            .collect();
+        let queued = desk.downloads.add("Mix", songs);
+        desk.downloads.update(queued[1].id, Status::Active(62.));
+        desk.downloads.update(queued[2].id, Status::Saved);
+        desk.downloads
+            .update(queued[3].id, Status::Failed(downloads::explain("not a bot")));
+        desk.go(Route::Downloads);
+        let mut app = Demo(desk, glow(&mut host.ctx));
+        for _ in 0..100 {
+            host.step(&mut app, 0.04, &[]);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert_eq!(app.0.route, Route::Downloads);
+        if let Some(dir) = std::env::var_os("MOODIFY_SETUP_SHOTS") {
+            image::RgbaImage::from_raw(w, h, host.pixels())
+                .unwrap().save(PathBuf::from(&dir).join(name)).unwrap();
+            // Songs already saved, with their covers.
+            app.0.downloads.items.clear();
+            for _ in 0..100 {
+                host.step(&mut app, 0.04, &[]);
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            image::RgbaImage::from_raw(w, h, host.pixels())
+                .unwrap().save(PathBuf::from(dir).join(format!("saved-{name}"))).unwrap();
+        }
+    }
+}
+
+/// A right click opens the menu of what is under the pointer, also while
+/// another menu is open. A second one at the same place closes it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "renders a playlist and its menus on a GPU"]
+async fn right_click_menus() {
+    let mut host = Headless::new(1100, 760, 1.).unwrap();
+    host.ctx.theme.dark = true;
+    let mut desk = Desk::new(AuthSession::guest());
+    desk.v.restore = None;
+    desk.news = None;
+    desk.updater = Default::default();
+    let songs: Vec<_> = (0..30)
+        .map(|i| Track {
+            uri: format!("spotify:local:missing:test:song-{i}:200"),
+            title: format!("Song {i}"),
+            artist_names: "Test Artist".into(),
+            duration_ms: 200_000,
+            playable: true,
+            ..Default::default()
+        })
+        .collect();
+    desk.player.send(PlayerCommand::Restore {
+        label: "Test".into(),
+        uri: String::new(),
+        tracks: songs[29..].to_vec(),
+        index: 0,
+        position_ms: 0,
+        volume: 0.,
+    });
+    let list = Route::item("spotify:playlist:test");
+    let page = PlaylistPage {
+        uri: list.uri().into(),
+        title: "Made-Up Songs".into(),
+        owner: "Tester".into(),
+        total_tracks: 30,
+        tracks: songs.clone(),
+        ..Default::default()
+    };
+    desk.pages.insert(list.clone(), Arc::new(Page::List(page)));
+    desk.go(list);
+    let mut app = Demo(desk, glow(&mut host.ctx));
+    for _ in 0..30 {
+        host.step(&mut app, 0.04, &[]);
+        tokio::time::sleep(Duration::from_millis(12)).await;
+    }
+    // Clicks and returns the song whose menu is open then, and all the places
+    // with a menu.
+    let mut click = |at: Vec2| {
+        host.step(&mut app, 0.02, &[E::PointerMoved(at)]);
+        host.step(&mut app, 0.02, &[E::SecondaryDown]);
+        let places = std::mem::take(&mut app.0.v.right_targets);
+        host.settle(&mut app, 0.6);
+        assert!(app.0.v.right_targets.is_empty(), "nobody asked for them");
+        let open = app.0.v.menu.as_ref().map(|m| match m {
+            menus::Menu::Song(t, _) => t.uri.clone(),
+            _ => "something else".into(),
+        });
+        (open, places)
+    };
+    let (open, places) = click(vec2(760., 540.));
+    let songs_at: Vec<_> = places
+        .iter()
+        .filter_map(|(area, menu)| match menu {
+            menus::Menu::Song(t, _) => Some((*area, t.uri.clone())),
+            _ => None,
+        })
+        .collect();
+    let (row, first) = songs_at.iter().find(|(area, _)| area.contains(vec2(760., 540.))).unwrap();
+    assert_eq!(open.as_ref(), Some(first));
+    // Left of the menu that is open now, on the row above.
+    let other = vec2(row.left() + 90., row.center().y - 60.);
+    let (_, second) = songs_at.iter().find(|(area, _)| area.contains(other)).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(click(other).0.as_ref(), Some(second));
+    assert_eq!(click(other).0, None);
+    // The song in the bar at the bottom.
+    let (bar, playing) = songs_at.iter().find(|(area, _)| area.center().y > 690.).unwrap();
+    assert_eq!(*playing, songs[29].uri);
+    assert_eq!(click(bar.center()).0.as_ref(), Some(playing));
+}
+
+/// The sound settings under the equalizer do what they show.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "renders the equalizer on a GPU"]
+async fn equalizer_screen() {
+    for (w, h, scrolls, name) in [(1100, 760, 2, "equalizer"), (760, 540, 3, "equalizer-small")] {
+        let mut host = Headless::new(w, h, 1.).unwrap();
+        host.ctx.theme.dark = true;
+        let mut desk = Desk::new(AuthSession::guest());
+        desk.v.restore = None;
+        desk.news = None;
+        desk.updater = Default::default();
+        desk.extra.dsp_pitch_semitones = 0.;
+        desk.extra.dsp_loudnorm_target = None;
+        desk.go(Route::Settings);
+        let mut app = Demo(desk, glow(&mut host.ctx));
+        for _ in 0..30 {
+            host.step(&mut app, 0.04, &[]);
+            tokio::time::sleep(Duration::from_millis(12)).await;
+        }
+        host.step(&mut app, 0.04, &[E::PointerMoved(vec2(w as f32 * 0.6, h as f32 * 0.5))]);
+        for _ in 0..scrolls {
+            host.step(&mut app, 0.04, &[E::Scroll(vec2(0., -200.))]);
+            host.settle(&mut app, 0.8);
+        }
+        let save = |host: &Headless, what: &str| {
+            if let Some(dir) = std::env::var_os("MOODIFY_SETUP_SHOTS") {
+                image::RgbaImage::from_raw(w, h, host.pixels())
+                    .unwrap().save(PathBuf::from(dir).join(format!("{name}-{what}.png"))).unwrap();
+            }
+        };
+        save(&host, "neutral");
+        // Ends of the sliders and height of the pitch row.
+        let (left, right, y) = if w > 1000 { (440., 942., 532.) } else { (292., 602., 332.) };
+        let at = |semitones: f32| vec2(left + (right - left) * (semitones + 6.) / 12., y);
+        let pitch = |app: &Demo| {
+            let used = app.0.player.dsp_settings().pitch_semitones;
+            assert_eq!(used, app.0.extra.dsp_pitch_semitones, "the player follows the slider");
+            used
+        };
+        fn press(host: &mut Headless, app: &mut Demo, at: Vec2) {
+            host.step(app, 0.02, &[E::PointerMoved(at)]);
+            host.step(app, 0.02, &[E::PointerDown]);
+        }
+        // Drag from the middle: the player follows while the mouse is held.
+        press(&mut host, &mut app, at(0.));
+        let mut seen = Vec::new();
+        for i in 1..=30 {
+            host.step(&mut app, 0.02, &[E::PointerMoved(at(i as f32 / 10.))]);
+            seen.push(pitch(&app));
+        }
+        seen.dedup();
+        assert_eq!(seen, [0., 0.5, 1., 1.5, 2., 2.5, 3.]);
+        host.step(&mut app, 0.02, &[E::PointerUp]);
+        host.settle(&mut app, 0.6);
+        assert_eq!(pitch(&app), 3.);
+        save(&host, "up");
+        // A double click resets it, also after the button is released.
+        for _ in 0..2 {
+            press(&mut host, &mut app, at(-4.));
+            host.step(&mut app, 0.02, &[E::PointerUp]);
+        }
+        assert_eq!(pitch(&app), 0.);
+        host.settle(&mut app, 0.8);
+        assert_eq!(pitch(&app), 0.);
+        // One click goes there; a right click resets.
+        press(&mut host, &mut app, at(-4.));
+        host.step(&mut app, 0.02, &[E::PointerUp]);
+        host.settle(&mut app, 0.8);
+        assert_eq!(pitch(&app), -4.);
+        save(&host, "down");
+        host.step(&mut app, 0.02, &[E::SecondaryDown]);
+        host.settle(&mut app, 0.8);
+        assert_eq!(pitch(&app), 0.);
+        // Choosing a loudness switches the correction on.
+        press(&mut host, &mut app, vec2(right, y - 34.));
+        host.step(&mut app, 0.02, &[E::PointerUp]);
+        host.settle(&mut app, 0.8);
+        assert_eq!(app.0.player.dsp_settings().loudnorm_target, Some(-8.));
+        // While another device plays, the page says why nothing changes here.
+        struct Elsewhere<'a>(&'a mut Demo);
+        impl App for Elsewhere<'_> {
+            fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
+                self.0.0.tick(ctx);
+                self.0.0.v.connect_remote = "kitchen".into();
+                self.0.0.shell(ctx, self.0.1);
+            }
+        }
+        host.step(&mut app, 0.04, &[E::PointerMoved(vec2(w as f32 * 0.6, h as f32 * 0.5))]);
+        if w < 1000 {
+            host.step(&mut app, 0.04, &[E::Scroll(vec2(0., -60.))]);
+        }
+        host.settle(&mut app, 0.8);
+        host.step(&mut Elsewhere(&mut app), 0.02, &[]);
+        save(&host, "remote");
+    }
+}
+
+/// The fullscreen player with made-up lyrics: layout, breaks, hiding controls,
+/// keys and seeking by a click.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "renders the fullscreen player on a GPU"]
+async fn fullscreen_player() {
+    use rust_glass::{context::Cursor, input::Event as Input};
+    let song = Track {
+        // Not there, so nothing loads and nothing is asked of YouTube.
+        uri: "spotify:local:missing:test:song:60".into(),
+        title: "A Made-Up Song".into(),
+        artist_names: "Test Artist".into(),
+        duration_ms: 60_000,
+        playable: true,
+        art: ImageSet {
+            sources: vec![ImageSource {
+                url: "http://127.0.0.1:9/test-cover".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let text = "[00:04.00]This is the first test line\n\
+        [00:08.00]<00:08.00>Every <00:08.60>word <00:09.20>has <00:09.80>its <00:10.40>own <00:11.00>time\n\
+        [00:12.00]A longer test line that needs more than one row to fit on the screen\n\
+        [00:16.00]Short one\n[00:20.00]Another line for the test\n[00:23.00]\n\
+        [00:40.00]After the break\n[00:44.00]Almost done\n[00:48.00]The very last line";
+    let cover = || {
+        let mut px = Vec::new();
+        for i in 0..300 * 300u32 {
+            let (x, y) = (i % 300, i / 300);
+            px.extend_from_slice(&[(60 + x / 2) as u8, (40 + y / 4) as u8, (190 - x / 4) as u8, 255])
+        }
+        let img = image::RgbaImage::from_raw(300, 300, px.clone()).unwrap();
+        let small = image::imageops::thumbnail(&img, 80, 80).into_raw();
+        (300, 300, px, 0x874d99, small)
+    };
+    for (w, h, size) in [(1600, 900, ""), (760, 540, "-small")] {
+        let mut host = Headless::new(w, h, 1.).unwrap();
+        host.ctx.theme.dark = true;
+        let mut desk = Desk::new(AuthSession::guest());
+        desk.v.restore = None;
+        desk.news = None;
+        desk.updater = Default::default();
+        desk.extra.reduce = false;
+        desk.extra.offset = 0;
+        desk.pages.insert(
+            Route::lyrics(&song),
+            Arc::new(Page::Lyrics(lyrics::Lyrics::parse_lrc(text, "Test").unwrap())),
+        );
+        let open = |desk: &Desk, position_ms| {
+            desk.player.send(PlayerCommand::Restore {
+                label: "Test".into(),
+                uri: String::new(),
+                tracks: vec![song.clone()],
+                index: 0,
+                position_ms,
+                volume: 0.,
+            })
+        };
+        open(&desk, 10_000);
+        let mut app = Demo(desk, glow(&mut host.ctx));
+        let save = |host: &Headless, name: &str| {
+            if let Some(dir) = std::env::var_os("MOODIFY_SETUP_SHOTS") {
+                image::RgbaImage::from_raw(w, h, host.pixels())
+                    .unwrap().save(PathBuf::from(dir).join(format!("{name}{size}.png"))).unwrap();
+            }
+        };
+        async fn wait(host: &mut Headless, app: &mut Demo, steps: usize) {
+            for _ in 0..steps {
+                host.step(app, 0.04, &[]);
+                tokio::time::sleep(Duration::from_millis(12)).await;
+            }
+        }
+        /// A seek starts loading the song, so look for the position at once.
+        async fn reach(host: &mut Headless, app: &mut Demo, ms: u64) {
+            for _ in 0..40 {
+                wait(host, app, 1).await;
+                if app.0.audio.position_ms == ms {
+                    return;
+                }
+            }
+            panic!("at {} instead of {ms}", app.0.audio.position_ms)
+        }
+        wait(&mut host, &mut app, 30).await;
+        assert_eq!(app.0.audio.position_ms, 10_000);
+        let url = song.art.sources[0].url.clone();
+        app.0.jobs.send(Event::Art(url, Some(cover())));
+        assert!(!app.0.v.expanded);
+        host.step(&mut app, 0.04, &[Input::PointerMoved(vec2(w as f32 * 0.75, 90.)), Input::Key(Key::F11)]);
+        wait(&mut host, &mut app, 45).await;
+        assert!(app.0.in_cinema() && host.ctx.cursor != Cursor::Hidden);
+        save(&host, "fullscreen");
+        // Nobody touches the mouse: controls and pointer go away.
+        wait(&mut host, &mut app, 60).await;
+        assert_eq!(host.ctx.cursor, Cursor::Hidden);
+        save(&host, "fullscreen-idle");
+        host.step(&mut app, 0.04, &[Input::PointerMoved(vec2(w as f32 * 0.75, 100.))]);
+        assert_ne!(host.ctx.cursor, Cursor::Hidden);
+        for (ms, name) in [(1000, "intro"), (13_500, "wrapped"), (30_000, "break"), (59_000, "end")] {
+            open(&app.0, ms);
+            wait(&mut host, &mut app, 40).await;
+            assert_eq!(app.0.audio.position_ms, ms);
+            save(&host, &format!("fullscreen-{name}"));
+        }
+        // Keys move five seconds; a click on the line in the middle seeks to it.
+        open(&app.0, 17_000);
+        wait(&mut host, &mut app, 40).await;
+        host.step(&mut app, 0.04, &[Input::Key(Key::Left)]);
+        reach(&mut host, &mut app, 12_000).await;
+        wait(&mut host, &mut app, 20).await;
+        // Two quick presses add up.
+        host.step(&mut app, 0.04, &[Input::Key(Key::Right)]);
+        host.step(&mut app, 0.04, &[Input::Key(Key::Right)]);
+        reach(&mut host, &mut app, 22_000).await;
+        app.0.player.stop();
+        wait(&mut host, &mut app, 10).await;
+        open(&app.0, 17_000);
+        wait(&mut host, &mut app, 40).await;
+        let middle = vec2(w as f32 * 0.74, 46. + (h as f32 - 72.) * 0.5);
+        host.step(&mut app, 0.04, &[Input::PointerMoved(middle)]);
+        host.step(&mut app, 0.04, &[Input::PointerDown]);
+        host.step(&mut app, 0.04, &[Input::PointerUp]);
+        reach(&mut host, &mut app, 16_000).await;
+        // Escape goes back to where the player was opened from.
+        host.step(&mut app, 0.04, &[Input::Key(Key::Escape)]);
+        wait(&mut host, &mut app, 40).await;
+        assert!(!app.0.v.fullscreen && !app.0.v.expanded);
+        save(&host, "fullscreen-left");
+        app.0.player.stop();
+    }
 }

@@ -19,6 +19,11 @@ pub struct ImageSet {
 }
 
 impl ImageSet {
+    /// Like [`Self::pick`], but only for images other apps can load: not the
+    /// covers embedded in local files.
+    pub fn pick_remote(&self, target: u32) -> Option<String> {
+        self.pick(target).filter(|u| u.starts_with("http"))
+    }
     /// Picks the smallest source that is at least `target` wide, otherwise the largest.
     pub fn pick(&self, target: u32) -> Option<String> {
         if self.sources.is_empty() {

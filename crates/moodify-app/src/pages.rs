@@ -56,6 +56,14 @@ impl Desk {
             self.settings(ui);
             return;
         }
+        if *route == Route::Downloads {
+            // The queue is usable while the saved songs are still loading.
+            self.downloads_page(ui, match p {
+                Some(Page::Files(ts)) => ts,
+                _ => &[],
+            });
+            return;
+        }
         let Some(p) = p else {
             if let Some(err) = self.errors.get(route) {
                 empty(ui, Icon::Wifi, "Couldn’t open this page", err);
@@ -447,8 +455,7 @@ impl Desk {
                     }
                     if let Some(track) = tracks.get(i) {
                         self.v
-                            .right_targets
-                            .push((b, Menu::track(track.clone(), None)));
+                            .right_target(ui.ctx, b, || Menu::track(track.clone(), None));
                     }
                     let (r, h) = hit(ui, &e.uri, b, &e.name);
                     surface(ui, b, 18., h);
@@ -561,17 +568,19 @@ impl Desk {
                     if !a.intersects(&ui.clip) {
                         continue;
                     }
-                    let menu = if item.kind == EntityKind::Artist
-                        || item.uri.starts_with("spotify:artist:")
-                    {
-                        Menu::artist(ArtistRef {
-                            uri: item.uri.clone(),
-                            name: item.title.clone(),
-                        })
-                    } else {
-                        Menu::Details(item.uri.clone(), item.title.clone(), false)
+                    let menu = || {
+                        if item.kind == EntityKind::Artist
+                            || item.uri.starts_with("spotify:artist:")
+                        {
+                            Menu::artist(ArtistRef {
+                                uri: item.uri.clone(),
+                                name: item.title.clone(),
+                            })
+                        } else {
+                            Menu::Details(item.uri.clone(), item.title.clone(), false)
+                        }
                     };
-                    self.v.right_targets.push((a, menu.clone()));
+                    self.v.right_target(ui.ctx, a, menu);
                     let (r, h) = hit(ui, ("recent", n), a, &item.title);
                     ui.painter().fill(a, 14., Color::white(0.08 * h));
                     self.cover(
@@ -618,7 +627,7 @@ impl Desk {
                         self.open(ui.ctx, &item.uri)
                     }
                     if r.secondary_clicked {
-                        self.popup(ui.ctx, menu)
+                        self.popup(ui.ctx, menu())
                     }
                 }
                 self.paging(ui, s.next_offset, 50)
@@ -935,8 +944,7 @@ impl Desk {
                     self.start(name, u, ts, ui.ctx.frame as usize % ts.len())
                 }
             }
-            // Download whole album/playlist for offline listening
-            // (Spotify tracks via the decrypted-audio pipeline).
+            // Download whole album/playlist for offline listening.
             let dl_x = if own { 118. } else { 262. };
             if matches!(kind, Some(LibraryKind::Album | LibraryKind::Playlist))
                 && icon(
@@ -948,11 +956,7 @@ impl Desk {
                     false,
                 )
             {
-                self.jobs.download_tracks(name.to_string(), ts.to_vec());
-                ui.ctx.toast(
-                    Some(Icon::Download),
-                    &format!("Downloading {name}…"),
-                );
+                self.download(ui.ctx, name, ts);
             }
         }
         if let Some(k) = kind {
@@ -1385,7 +1389,7 @@ impl Desk {
         }
     }
     fn card_menu(&mut self, ctx: &mut Context, c: &Card) {
-        let menu = self.card_target(c);
+        let menu = Self::card_target(c);
         self.popup(ctx, menu)
     }
     fn reveal(&self, ui: &mut Ui, a: Rect) -> f32 {
@@ -1420,7 +1424,7 @@ impl Desk {
         ui.opacity = old;
         clicked
     }
-    fn card_target(&self, c: &Card) -> Menu {
+    fn card_target(c: &Card) -> Menu {
         if let Some(t) = &c.track {
             Menu::track(t.clone(), None)
         } else if c.kind == EntityKind::Artist || c.uri.starts_with("spotify:artist:") {
@@ -1434,8 +1438,7 @@ impl Desk {
     }
 
     fn quick(&mut self, ui: &mut Ui, a: Rect, c: &Card) {
-        let menu = self.card_target(c);
-        self.v.right_targets.push((a, menu));
+        self.v.right_target(ui.ctx, a, || Self::card_target(c));
         let (r, _) = hit(ui, ("quick", &c.uri), a, &c.title);
         let h = card_hover(ui, &r);
         let d = press(ui, &r);
@@ -1561,8 +1564,7 @@ impl Desk {
             if !b.intersects(&a.shrink(1.)) {
                 continue;
             }
-            let menu = self.card_target(c);
-            self.v.right_targets.push((b, menu));
+            self.v.right_target(ui.ctx, b, || Self::card_target(c));
             let (r, _) = hit(ui, (id, "card", i), b, &c.title);
             let h = card_hover(ui, &r);
             let d = press(ui, &r);

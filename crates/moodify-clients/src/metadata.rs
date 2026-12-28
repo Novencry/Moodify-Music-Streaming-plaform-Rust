@@ -164,7 +164,7 @@ pub async fn fetch_metadata(client: &reqwest::Client, track: &Track) -> Option<T
             .get(musicbrainz_url(&track.artist, &track.title))
             .header(
                 "User-Agent",
-                "Moodify/0.2 ( https://github.com/MusicPlayer )",
+                crate::lyrics::USER_AGENT,
             )
             .header("Accept", "application/json")
             .send()

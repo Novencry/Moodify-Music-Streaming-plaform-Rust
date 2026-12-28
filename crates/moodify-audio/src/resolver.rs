@@ -437,7 +437,12 @@ impl Resolver {
             if let Some(m) = self.matcher.cached_match(&track.id, track.duration_sec) {
                 return Ok(m.video_id);
             }
-            let mut meta = fetch_spotify_meta(&track.id);
+            // The page is only needed when the song's name isn't known yet.
+            let mut meta = if track.title.is_empty() {
+                fetch_spotify_meta(&track.id)
+            } else {
+                SpotifyTrackMeta::default()
+            };
             if meta.title.is_empty() {
                 meta = SpotifyTrackMeta {
                     title: track.title.clone(),
@@ -504,6 +509,20 @@ impl Resolver {
         ytdlp::pick_cached_audio(&names, video_id, tier).map(|n| self.cache_dir.join(n))
     }
 
+    /// The file for a track that is on this device already. Never goes online
+    /// or starts yt-dlp.
+    pub fn on_disk(&self, track: &Track) -> Option<PathBuf> {
+        if !track.local_file.is_empty() {
+            let path = PathBuf::from(&track.local_file);
+            return path.is_file().then_some(path);
+        }
+        if track.source == TrackSource::Spotify && is_spotify_track_id(&track.id) {
+            let found = self.matcher.cached_match(&track.id, track.duration_sec)?;
+            return self.cached_file(&found.video_id);
+        }
+        is_youtube_id(&track.id).then(|| self.cached_file(&track.id))?
+    }
+
     /// First-hit-wins resolution (see module docs).
     pub fn resolve(&self, track: &Track) -> Result<ResolvedAudio, ResolveError> {
         if !track.local_file.is_empty() {
@@ -544,6 +563,14 @@ impl Resolver {
     }
 
     fn download_for_video_id(&self, video_id: &str) -> Result<PathBuf, ResolveError> {
+        self.download_for_video_id_with(video_id, &mut |_| true)
+    }
+
+    fn download_for_video_id_with(
+        &self,
+        video_id: &str,
+        progress: &mut dyn FnMut(f32) -> bool,
+    ) -> Result<PathBuf, ResolveError> {
         if let Some(cached) = self.cached_file(video_id) {
             return Ok(cached);
         }
@@ -555,12 +582,13 @@ impl Resolver {
             .join(format!("{video_id}.{}%(ext)s", ytdlp::audio_file_tag(tier)))
             .to_string_lossy()
             .into_owned();
-        ytdlp::download_audio_exe(
+        ytdlp::download_audio_exe_with(
             &exe,
             video_id,
             &template,
             self.quality_index,
             self.sponsor_block_remove,
+            progress,
         )?;
         self.cached_file(video_id)
             .ok_or_else(|| ResolveError::NotFound("download produced no cache file".into()))
@@ -569,11 +597,21 @@ impl Resolver {
     /// Downloads (or finds in cache) the audio for `track` — the
     /// cache-fill path used by prefetch and explicit downloads.
     pub fn download_for_cache(&self, track: &Track) -> Result<PathBuf, ResolveError> {
+        self.download_for_cache_with(track, &mut |_| true)
+    }
+
+    /// Like [`Self::download_for_cache`], reporting percent complete.
+    /// Returning `false` from `progress` cancels the download.
+    pub fn download_for_cache_with(
+        &self,
+        track: &Track,
+        progress: &mut dyn FnMut(f32) -> bool,
+    ) -> Result<PathBuf, ResolveError> {
         if !track.local_file.is_empty() && Path::new(&track.local_file).is_file() {
             return Ok(PathBuf::from(&track.local_file));
         }
         let video_id = self.video_id_for(track)?;
-        self.download_for_video_id(&video_id)
+        self.download_for_video_id_with(&video_id, progress)
     }
 }
 

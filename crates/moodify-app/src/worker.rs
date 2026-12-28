@@ -1,7 +1,8 @@
 //! Network and blocking work live outside the render loop. Each signed-in
 //! session owns a separate channel, so a late reply cannot reach a new account.
 use super::*;
-use native::decode_canvas;
+use downloads::{explain, Request, Status};
+use std::sync::atomic::Ordering;
 
 pub enum Event {
     Outputs(Vec<(String, String)>),
@@ -10,7 +11,7 @@ pub enum Event {
     Page(Route, u64, Result<Arc<Page>, &'static str>),
     Art(String, Option<(u32, u32, Vec<u8>, u32, Vec<u8>)>),
     Canvas(String, u64, Result<Option<canvas::CanvasInfo>, ()>),
-    Movie(String, u64, Vec<Arc<Vec<u8>>>),
+    Movie(String, u64, Option<(Arc<Vec<u8>>, film::Film)>),
     History(Option<Vec<RecentItem>>),
     Changed(Result<Option<String>, &'static str>),
     Picked(Option<String>),
@@ -25,6 +26,10 @@ pub enum Event {
     /// Search-as-you-type suggestions for one exact query string:
     /// (query, song tracks, query completion strings).
     Suggestions(String, Vec<Track>, Vec<String>),
+    /// Progress of one song on the Downloads page.
+    Download(u64, Status),
+    /// Songs Spotify couldn't deliver, to fetch from YouTube.
+    DownloadInstead(String, Vec<Track>),
     /// Album/playlist download finished: (label, saved, total).
     Downloaded(String, usize, usize),
 }
@@ -60,22 +65,87 @@ impl Jobs {
             j.send(Event::Suggestions(query, songs, queries));
         });
     }
-    /// Downloads an album/playlist to `downloads/<label>/` on this
-    /// device (Spotify tracks via the decrypted-audio pipeline,
-    /// Moodify tracks via the bridge resolver), then registers the
-    /// files as local files so they appear under Offline/Local Files.
+    /// Downloads songs from the open sources to `downloads/<label>/`, one at
+    /// a time across all batches, reporting each song's progress.
+    pub fn download_queue(&self, requests: Vec<Request>) {
+        static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        if requests.is_empty() {
+            return;
+        }
+        let j = self.clone();
+        tokio::spawn(async move {
+            let _turn = TURN.lock().await;
+            let total = requests.len();
+            let mut done: Vec<(String, PathBuf)> = Vec::new();
+            for r in requests {
+                if r.cancel.load(Ordering::Relaxed) {
+                    continue;
+                }
+                j.send(Event::Download(r.id, Status::Active(0.)));
+                let (id, cancel, jobs) = (r.id, r.cancel.clone(), j.clone());
+                let dir = moodify_bridge::downloads_dir().join(download_slug(&r.label));
+                let folder = dir.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let mut shown = 0.;
+                    moodify_bridge::download(&r.track, &folder, &download_file_stem(&r.track), &mut |p| {
+                        if p - shown >= 1. {
+                            shown = p;
+                            jobs.send(Event::Download(id, Status::Active(p)));
+                        }
+                        !cancel.load(Ordering::Relaxed)
+                    })
+                    .map(|_| r.label)
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                j.send(Event::Download(
+                    id,
+                    match result {
+                        Ok(label) => {
+                            done.push((label, dir));
+                            Status::Saved
+                        }
+                        Err(e) => Status::Failed(explain(&e)),
+                    },
+                ));
+            }
+            if done.is_empty() {
+                return;
+            }
+            let label = done[0].0.clone();
+            let label = if done.iter().all(|d| d.0 == label) {
+                label
+            } else {
+                "Downloads".into()
+            };
+            let saved = done.len();
+            let mut dirs: Vec<PathBuf> = done.into_iter().map(|d| d.1).collect();
+            dirs.sort();
+            dirs.dedup();
+            let _ = tokio::task::spawn_blocking(move || local_files::scan_and_register(&dirs)).await;
+            j.send(Event::Downloaded(label, saved, total));
+        });
+    }
+    /// Downloads an album/playlist's Spotify tracks to `downloads/<label>/`
+    /// on this device, then registers the files as local files so they
+    /// appear under Offline/Local Files.
     pub fn download_tracks(&self, label: String, tracks: Vec<Track>) {
         let j = self.clone();
         tokio::spawn(async move {
             let total = tracks.len();
             let label2 = label.clone();
             let api = j.api.clone();
-            let done = tokio::task::spawn_blocking(move || {
+            let (done, failed) = tokio::task::spawn_blocking(move || {
                 download_album_blocking(&api, &label2, &tracks)
             })
             .await
-            .unwrap_or(0);
-            j.send(Event::Downloaded(label, done, total));
+            .unwrap_or_default();
+            if done > 0 || failed.is_empty() {
+                j.send(Event::Downloaded(label.clone(), done, total));
+            }
+            if !failed.is_empty() {
+                j.send(Event::DownloadInstead(label, failed));
+            }
         });
     }
     pub fn dj_access(&self) {
@@ -135,7 +205,7 @@ impl Jobs {
                 );
                 let mut home = match spotify {
                     Ok(h) => h,
-                    Err(e) if self.guest || !charts.is_empty() => HomeData {
+                    Err(_) if self.guest || !charts.is_empty() => HomeData {
                         greeting: "Made for you".into(),
                         ..Default::default()
                     },
@@ -297,7 +367,36 @@ impl Jobs {
                     .await
                     .unwrap_or_default(),
             ),
-            Route::Lyrics(u) => Page::Lyrics(lyrics::load_lyrics(api, u).await?),
+            Route::Downloads => Page::Files(
+                tokio::task::spawn_blocking(|| {
+                    // Pick up songs from a download that was cut short.
+                    let _ = local_files::register_new(&moodify_bridge::downloads_dir());
+                    local_files::load_registry()
+                        .iter()
+                        .filter(|f| moodify_bridge::is_download(&f.path))
+                        .map(local_files::LocalFile::as_track)
+                        .collect()
+                })
+                .await
+                .unwrap_or_default(),
+            ),
+            Route::Lyrics(song) => {
+                // Spotify's own lyrics first; other sources for everything else.
+                let own = if song.uri.starts_with("spotify:track:") && !self.guest {
+                    lyrics::load_lyrics(api, &song.uri).await.ok()
+                } else {
+                    None
+                };
+                match own.filter(|l| !l.lines.is_empty()) {
+                    Some(l) => Page::Lyrics(l),
+                    None => Page::Lyrics(find_lyrics(song).await.ok_or_else(|| {
+                        moodify_spotify::SpotifyError::Status {
+                            status: 404,
+                            body: "No lyrics found.".into(),
+                        }
+                    })?),
+                }
+            }
         })
     }
     pub fn image(&self, url: String, avatar: bool) {
@@ -312,14 +411,22 @@ impl Jobs {
                 };
                 Some(slot)
             };
-            let data = tokio::time::timeout(
-                Duration::from_secs(14),
-                j.api
-                    .get_public_bytes(&url, &[("User-Agent", "Spotify/1.3.14.3042")]),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok);
+            let data = if let Some(path) = url.strip_prefix(local_files::COVER_PREFIX) {
+                let path = PathBuf::from(path);
+                tokio::task::spawn_blocking(move || moodify_bridge::local_cover(&path))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                tokio::time::timeout(
+                    Duration::from_secs(14),
+                    j.api
+                        .get_public_bytes(&url, &[("User-Agent", "Spotify/1.3.14.3042")]),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+            };
             let img = tokio::task::spawn_blocking(move || {
                 let data = data?;
                 let img = image::load_from_memory(&data).ok()?;
@@ -507,69 +614,56 @@ impl Jobs {
             j.send(Event::Canvas(u, token, result));
         })
     }
+    /// Opens the song's video; `clip` when it was downloaded before.
     pub fn movie(
         &self,
         u: String,
         info: canvas::CanvasInfo,
+        clip: Option<Arc<Vec<u8>>>,
         token: u64,
     ) -> tokio::task::JoinHandle<()> {
         let j = self.clone();
         tokio::spawn(async move {
-            let frames = async {
-                let bytes = canvas::download_canvas(&j.api, &info).await.ok()?;
-                if bytes.len() > 24 * 1024 * 1024 {
+            let movie = async {
+                let clip = match clip {
+                    Some(clip) => clip,
+                    None => Arc::new(canvas::download_canvas(&j.api, &info).await.ok()?),
+                };
+                if clip.len() > 24 * 1024 * 1024 {
                     return None;
                 }
-                tokio::task::spawn_blocking(move || decode_canvas(bytes))
+                tokio::task::spawn_blocking(move || Some((clip.clone(), film::Film::open(clip)?)))
                     .await
                     .ok()?
             }
-            .await
-            .unwrap_or_default();
-            j.send(Event::Movie(u, token, frames));
+            .await;
+            j.send(Event::Movie(u, token, movie));
         })
     }
 }
 
 /// Downloads every track of an album/playlist into
 /// `downloads/<label-slug>/` and registers the files as local files.
-/// Spotify tracks go through the decrypted-audio pipeline (the same
-/// bytes the cache stores); Moodify tracks copy the bridge-resolved
-/// file. Returns how many tracks ended up saved (existing files count).
-fn download_album_blocking(api: &ApiClient, label: &str, tracks: &[Track]) -> usize {
+/// Only handles Spotify tracks, through the decrypted-audio pipeline (the
+/// same bytes the cache stores); see `download_queue` for the rest. Returns how many tracks ended up saved (existing files count).
+fn download_album_blocking(api: &ApiClient, label: &str, tracks: &[Track]) -> (usize, Vec<Track>) {
     let dir = moodify_bridge::downloads_dir().join(download_slug(label));
     if std::fs::create_dir_all(&dir).is_err() {
-        return 0;
+        return Default::default();
     }
     let sp = SpClient::new(api.clone());
     let cache = AudioCache::default_dir();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
-    let Ok(rt) = rt else { return 0 };
+    let Ok(rt) = rt else {
+        return Default::default();
+    };
     let mut done = 0usize;
+    let mut failed = Vec::new();
     for track in tracks {
         let stem = download_file_stem(track);
-        let saved: Option<PathBuf> = if moodify_bridge::is_moodify_uri(&track.uri)
-            && moodify_bridge::stream_url_for(track).is_none()
-        {
-            match moodify_bridge::resolve_to_path(track) {
-                Ok(src) => {
-                    let ext = src
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("ogg")
-                        .to_string();
-                    let dest = dir.join(format!("{stem}.{ext}"));
-                    if dest.is_file() || std::fs::copy(&src, &dest).is_ok() {
-                        Some(dest)
-                    } else {
-                        None
-                    }
-                }
-                Err(_) => None,
-            }
-        } else if track.uri.starts_with("spotify:track:")
+        let saved: Option<PathBuf> = if track.uri.starts_with("spotify:track:")
             || track.uri.starts_with("spotify:episode:")
         {
             match rt.block_on(sp.fetch_decrypted_ogg_cached(&track.uri, Some(&cache))) {
@@ -593,10 +687,33 @@ fn download_album_blocking(api: &ApiClient, label: &str, tracks: &[Track]) -> us
         };
         if saved.is_some() {
             done += 1;
+        } else if moodify_bridge::youtube_version(track).is_some() {
+            failed.push(track.clone());
         }
     }
     let _ = moodify_spotify::local_files::scan_and_register(std::slice::from_ref(&dir));
-    done
+    (done, failed)
+}
+
+/// Looks a song up with the lyrics services; timed lyrics win over plain ones.
+async fn find_lyrics(song: &Song) -> Option<lyrics::Lyrics> {
+    use moodify_clients::lyrics as services;
+    if song.title.is_empty() {
+        return None;
+    }
+    let hit = services::race_lyrics(
+        services::default_providers(),
+        services::LyricsQuery {
+            artist: services::clean_artist_for_lyrics(song.artist.clone()),
+            title: services::clean_title_for_lyrics(&song.title),
+            album: song.album.clone(),
+            duration_sec: song.seconds as i32,
+            video_id: String::new(),
+        },
+        &HashSet::new(),
+    )
+    .await?;
+    lyrics::Lyrics::parse_lrc(&hit.text, &hit.provider)
 }
 
 fn download_slug(label: &str) -> String {
@@ -651,9 +768,3 @@ fn write_atomic(dest: &std::path::Path, data: &[u8]) -> bool {
     }
     std::fs::rename(&tmp, dest).is_ok()
 }
-
-// Only short public Canvas clips. No audio, network protocols or persistent files.
-// Native NV12 uploads reuse one GPU texture for the whole loop.
-pub const VW: u32 = 288;
-pub const VH: u32 = 512;
-pub const FPS: f64 = 20.;

@@ -1,27 +1,47 @@
-# Moodify 0.1.1
+# Moodify 1.0.0
 
 ## What’s new
 
-- Shared-element transitions: cards and search-history rows morph into the page hero cover and back, with a matching reverse morph on Back/Forward and no fallback-cover flash.
-- Smoother pages: restored slide transitions after morphs, animated hero reveals, a spinner that fades in and out when data is missing, and search-history morphs.
-- Stable Home: switching Home facets or navigating back no longer flashes a stale Home layer or swaps the whole feed in place; Home refreshes in the background while you are on another page.
-- Smooth sidebar: active pill, icons, labels, Settings, and saved playlists fade between active and inactive states instead of snapping.
-- System tray everywhere: Linux uses StatusNotifierItem/DBusMenu and macOS uses a native menu bar item, alongside the existing Windows tray. Restoring from the tray replays the startup reveal animation.
-- More reliable Windows startup: DX12 is preferred with Vulkan and WARP/software fallbacks; startup failures now show a native error dialog and write `startup-error.log`.
+- Pitch works for every song, without breaks
+- Songs follow each other without a gap
+- Downloads page with progress and cover art
 
-## Updating from 0.1.6
+## Details
 
-Choose **Update Now** when prompted or open **Settings → Check for updates**.
+- The Downloads page shows each YouTube song as it downloads, explains failures, and lists everything saved on this device. Spotify downloads appear there once finished.
+- A YouTube song’s menu now has “Download”; before, only whole albums and playlists could be saved.
+- YouTube songs are saved with their title, artist and cover. Downloaded songs without a cover get one looked up by artist and title on Deezer; the audio files are not changed.
+- Audio the player cannot decode is converted to M4A when saved.
+- Songs from an interrupted download now appear in the list.
+- YouTube tools now update together with Moodify.
+- Spotify songs play and download from YouTube when Spotify isn’t connected or can’t deliver them.
+- Fullscreen (F11) is a new view: artwork and controls next to large lyrics that fill as they are sung. The controls hide after a few seconds and the display stays on.
+- Lyrics now also work for YouTube songs and local files.
+- Pitch had no effect on Spotify songs, and was too high and about 9% too fast on others. It now changes in the sound that is playing: at once, without a break or click, and at the right speed. Double-click the slider to reset it.
+- Loudnorm also had no effect on Spotify songs; it does now. A change applies to the current song after a moment.
+- A song that is already on this device starts exactly where the previous one ends, so live albums and mixes play through.
+- When headphones are unplugged or Windows switches to another output, the song carries on there. Before, it stopped without a word.
+- Seeking and moving the volume no longer click.
+- Crossfades keep an even level, and still fit when the next song loads slowly. Next, Stop and Pause in the middle of one fade both songs out instead of cutting the first one off.
+- Loud parts are limited more cleanly, which is easiest to hear with a boosted equalizer. Boosted sound is about 1 dB quieter for it.
+- Songs with another sample rate than the sound card are converted more accurately.
+- The sleep timer’s “End of track” stops exactly where the song ends. It could miss the end of songs from YouTube and keep playing.
+- Moodify needs about 40% less processor time while music plays, and far less while it is paused, with the same picture and sound. While other windows hide it completely, it draws only four times a second.
+- YouTube search results show their covers.
+- YouTube searches with very large results could stall for up to a minute and fail, and downloads could freeze when yt-dlp printed many warnings.
+- YouTube downloads no longer flash a console window on Windows.
+- App updates also refresh the bundled yt-dlp and ffmpeg, which previously stayed at the version first installed.
+- “Install Moodify” in the portable app now copies yt-dlp and ffmpeg too, and is no longer offered in a copy that is already installed.
+- The Windows installer shows the correct version and includes license texts.
+- The `.deb` no longer conflicts with the distribution’s ffmpeg and yt-dlp packages, and declares its dependencies.
+- On Linux and macOS the saved Spotify session is readable only by your user account.
 
 ## Downloads
 
 | Platform | Files |
 | --- | --- |
-| Windows x64 | `Rustify-0.1.7-windows-x86_64-Setup.exe` (installer) or `Rustify-0.1.7-windows-x86_64.exe` (portable) |
-| macOS 12+ (Apple Silicon and Intel) | `Rustify-0.1.7-macos-universal.dmg` or `.zip` |
-| Linux x86_64 (glibc 2.39+) | `.deb`, `.rpm`, Arch `.pkg.tar.zst`, AppImage, `.tar.gz`, or the standalone binary |
-| NixOS / Nix | `nix run github:Davidonchik/rustify` or `nix profile install github:Davidonchik/rustify` |
+| Windows x64 | `Moodify-Setup.exe` (installer) or `Moodify-windows-x64.zip` (portable) |
+| Debian / Ubuntu x64 | `moodify_1.0.0_amd64.deb` |
+| Other Linux x64 | `Moodify-linux-x64.tar.gz` |
 
-The macOS app is ad-hoc signed. See the [macOS guide](https://github.com/Davidonchik/rustify/blob/v0.1.7/MACOS.md#running-on-a-mac) for first-launch instructions.
-
-[Full changelog](https://github.com/Davidonchik/rustify/compare/v0.1.6...v0.1.7) · [License and third-party resources](https://github.com/Davidonchik/rustify/tree/v0.1.7#license-and-third-party-resources)
+Verify downloads with `SHA256SUMS.txt`. The Windows files are not code-signed, so SmartScreen may warn on first launch.

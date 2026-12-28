@@ -420,10 +420,14 @@ impl Painter<'_> {
         self.push(s, ANY_IMAGE);
     }
 
-    /// Display only the visible luma rectangle of a streamed NV12 surface.
-    pub fn video_nv12(&mut self, rect: Rect, image: ImageId, width: u32, height: u32) {
+    /// Displays a part of a streamed NV12 surface: `crop` is left, top, right
+    /// and bottom in pixels. `limited` is brightness from 16 to 235, `bt601`
+    /// the colors of standard definition instead of BT.709.
+    pub fn video_nv12(&mut self, rect: Rect, image: ImageId, crop: [u32; 4], limited: bool, bt601: bool) {
         let mut s = self.base(rect, Color::WHITE);
-        s.uv = [0., 0., width as f32, height as f32];
+        s.uv = crop.map(|v| v as f32);
+        s.color2[0] = f32::from(limited);
+        s.color2[1] = f32::from(bt601);
         s.kind = NV12;
         self.push(s, image);
     }

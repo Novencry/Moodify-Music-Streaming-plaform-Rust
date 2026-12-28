@@ -112,7 +112,7 @@ pub(super) fn controllable(s: &PlayerState) -> bool {
         // Spotify DJ clip, not a Moodify source) even though its local
         // synthetic track URI uses the combined scheme.
         (s.context_uri == moodify_spotify::dj::URI && t.narration.is_some())
-            || (!moodify_bridge::is_moodify_uri(&t.uri) && item(&t.uri))
+            || (!s.from_youtube && !moodify_bridge::is_moodify_uri(&t.uri) && item(&t.uri))
     })
 }
 
@@ -507,7 +507,7 @@ mod tests {
             assert!(!active(&s), "{uri}");
         }
         // Native Spotify tracks remain controllable.
-        let s = PlayerState {
+        let mut s = PlayerState {
             playing: true,
             now_playing: Some(Track {
                 uri: "spotify:track:4uLU6hMCjMI75M1A2tKUQC".into(),
@@ -516,5 +516,8 @@ mod tests {
             ..Default::default()
         };
         assert!(controllable(&s));
+        // The same song played from YouTube is not a Spotify session either.
+        s.from_youtube = true;
+        assert!(!controllable(&s));
     }
 }

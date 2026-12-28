@@ -408,7 +408,7 @@ impl Desk {
             && self.movie.uri == song.uri
             && song.uri.starts_with("spotify:track:")
             && !ui.ctx.software_renderer();
-        let video = canvas && !self.movie.frames.is_empty();
+        let video = canvas && self.movie.ready();
         let lift = ui
             .ctx
             .animate_bool(ui.make_id("lift"), playing, Tuning::new(0.46, 0.76));
@@ -441,7 +441,7 @@ impl Desk {
             ui.opacity = opacity
         }
         let active = if video {
-            let v = b.scale_from_center(worker::VW as f32 / worker::VH as f32, 1.);
+            let v = b.scale_from_center(film::SHAPE, 1.);
             let opacity = ui.opacity;
             ui.opacity *= show;
             let mut p = ui.painter();
@@ -456,8 +456,7 @@ impl Desk {
         ui.opacity = page_alpha;
         if !old && interactive {
             self.v
-                .right_targets
-                .push((active, Menu::track(song.clone(), None)));
+                .right_target(ui.ctx, active, || Menu::track(song.clone(), None));
             let (r, _) = hit(ui, "toggle", active, "Play or pause");
             if r.clicked() {
                 self.toggle()
@@ -804,8 +803,7 @@ impl Desk {
                 let b = row(ui, 58.);
                 let t = &item.track;
                 self.v
-                    .right_targets
-                    .push((b, Menu::track(t.clone(), None)));
+                    .right_target(ui.ctx, b, || Menu::track(t.clone(), None));
                 let (resp, hover) = hit(ui, "next-track", b, &t.title);
                 ui.painter().fill(b, 14., Color::white(hover * 0.08));
                 self.cover(ui, sub(b, 0., 3., 52., 52.), &t.art, false, Icon::Music);
@@ -870,17 +868,19 @@ impl Desk {
                         if !ui.clip.intersects(&b) {
                             continue;
                         }
-                        let menu = if item.kind == EntityKind::Artist
-                            || item.uri.starts_with("spotify:artist:")
-                        {
-                            Menu::artist(ArtistRef {
-                                uri: item.uri.clone(),
-                                name: item.title.clone(),
-                            })
-                        } else {
-                            Menu::Details(item.uri.clone(), item.title.clone(), false)
+                        let menu = || {
+                            if item.kind == EntityKind::Artist
+                                || item.uri.starts_with("spotify:artist:")
+                            {
+                                Menu::artist(ArtistRef {
+                                    uri: item.uri.clone(),
+                                    name: item.title.clone(),
+                                })
+                            } else {
+                                Menu::Details(item.uri.clone(), item.title.clone(), false)
+                            }
                         };
-                        self.v.right_targets.push((b, menu.clone()));
+                        self.v.right_target(ui.ctx, b, menu);
                         let (r, h) = hit(ui, ("recent", n), b, &item.title);
                         ui.painter().fill(b, 14., Color::white(h * 0.08));
                         self.cover(
@@ -911,7 +911,7 @@ impl Desk {
                             self.open(ui.ctx, &item.uri)
                         }
                         if r.secondary_clicked {
-                            self.popup(ui.ctx, menu)
+                            self.popup(ui.ctx, menu())
                         }
                     }
                 })
@@ -1364,7 +1364,7 @@ impl Desk {
         ScrollArea::new().id("about").fade(8., 22.).show(ui, |ui| {
             let w = ui.available_width();
             let a = row(ui, w);
-            if video && !self.movie.frames.is_empty() {
+            if video && self.movie.ready() {
                 let clip = Rect::from_center_size(a.center(), vec2(w * 9. / 16., w));
                 surface(ui, a, 24., 0.);
                 self.movie.draw(ui, clip, audio.is_playing())

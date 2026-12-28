@@ -1,9 +1,11 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod artist_modal;
 mod chrome;
+mod cinema;
 mod connect;
 mod credits;
 mod dj;
+mod downloads;
 mod equalizer;
 mod instance;
 mod media;
@@ -12,6 +14,9 @@ mod stage;
 mod verse;
 use rust_glass::winit::window::{Fullscreen, Window};
 mod changes;
+mod film;
+#[cfg(test)]
+mod look;
 mod library;
 mod menus;
 mod native;
@@ -301,11 +306,13 @@ impl Moodify {
                     // Combined app: unpaired mode — local files, yt-dlp
                     // search, radio, Deezer and the Moodify library all
                     // work without a Spotify account.
+                    let guest = "Continue without Spotify";
+                    let guest_w = ui.ctx.measure(guest, 14., Weight::Semibold).x.min(w);
                     if link_text_ex(
                         ui,
                         "guest-continue",
-                        sub(a, 0., 254., w, 28.),
-                        "Continue without Spotify",
+                        sub(a, (w - guest_w) * 0.5, 254., guest_w + 1., 28.),
+                        guest,
                         14.,
                         Weight::Semibold,
                         ACCENT,
@@ -530,6 +537,7 @@ fn main() {
 }
 
 struct Desk {
+    downloads: downloads::Downloads,
     #[cfg(windows)]
     setup_child: Option<std::process::Child>,
     dj: dj::PanelState,
