@@ -42,7 +42,7 @@
 | Platform | Files |
 | --- | --- |
 | Windows x64 | `Moodify-Setup.exe` (installer) or `Moodify-windows-x64.zip` (portable) |
-| Debian / Ubuntu x64 | `moodify_1.0.0_amd64.deb` |
+| Debian / Ubuntu x64 | `moodify_3.0.0_amd64.deb` |
 | Other Linux x64 | `Moodify-linux-x64.tar.gz` |
 
 Verify downloads with `SHA256SUMS.txt`. The Windows files are not code-signed, so SmartScreen may warn on first launch.
