@@ -52,31 +52,21 @@ impl SettingsValue {
 pub struct SettingsStore {
     pub root: String,
     #[cfg(not(windows))]
-    mem: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, SettingsValue>>>,
+    mem: Mem,
 }
+
+#[cfg(not(windows))]
+type Mem = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, SettingsValue>>>;
 
 /// Non-Windows stores are in-memory; sharing one map per root makes two
 /// stores with the same root observe each other's writes (the registry
 /// behaviour Windows gets for free), instead of each starting empty.
 #[cfg(not(windows))]
-static MEM_STORES: std::sync::Mutex<
-    std::collections::HashMap<
-        String,
-        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, SettingsValue>>>,
-    >,
-> = std::sync::Mutex::new(std::collections::HashMap::new());
-
-#[cfg(not(windows))]
-fn mem_for_root(
-    root: &str,
-) -> std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, SettingsValue>>> {
-    let mut stores = MEM_STORES.lock().unwrap_or_else(|e| e.into_inner());
-    stores
-        .entry(root.to_string())
-        .or_insert_with(|| {
-            std::sync::Arc::new(std::sync::Mutex::new(Default::default()))
-        })
-        .clone()
+fn mem_for_root(root: &str) -> Mem {
+    static STORES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Mem>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut stores = STORES.lock().unwrap_or_else(|e| e.into_inner());
+    stores.entry(root.to_string()).or_default().clone()
 }
 
 impl Default for SettingsStore {
