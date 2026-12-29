@@ -810,7 +810,15 @@ impl Art {
             self.failed.insert(u, ctx.time);
         }
     }
-    pub fn wallpaper(&mut self, ctx: &mut Context, art: Option<&ImageSet>, g: ImageId, color: u32) {
+    /// `turns` are the angles of [`Painter::drift`], or `None` to stand still.
+    pub fn wallpaper(
+        &mut self,
+        ctx: &mut Context,
+        art: Option<&ImageSet>,
+        g: ImageId,
+        color: u32,
+        turns: Option<[f32; 4]>,
+    ) {
         let id = art.and_then(|art| {
             art.sources.iter().find_map(|s| {
                 self.images.get_mut(&s.url).map(|e| {
@@ -845,17 +853,15 @@ impl Art {
         let s = ctx.screen;
         let mut p = ctx.background();
         let uv = rect(0.03, 0.06, 0.94, 0.88);
+        let mut cover = |id, alpha| match turns {
+            Some(turns) => p.drift(s, id, turns, Color::white(alpha)),
+            None => p.image(s, 0., id, uv, Color::white(alpha)),
+        };
         if let Some(old) = self.previous {
-            p.image(
-                s,
-                0.,
-                old,
-                uv,
-                Color::white(if self.wall.is_none() { 1. - t } else { 1. }),
-            )
+            cover(old, if self.wall.is_none() { 1. - t } else { 1. })
         }
         if let Some(new) = self.wall {
-            p.image(s, 0., new, uv, Color::white(t * t * (3. - 2. * t)))
+            cover(new, t * t * (3. - 2. * t))
         }
         if self.wall.is_some() || self.previous.is_some() {
             p.gradient(

@@ -30,6 +30,7 @@ const LINE: u32 = 5u;
 const HALF: u32 = 6u;
 const NV12: u32 = 7u;
 const WAVES: u32 = 8u;
+const DRIFT: u32 = 9u;
 
 // Same palette and resting curves as the software wallpaper. Only the
 // wave geometry and the position of the highlights change over time.
@@ -61,6 +62,41 @@ fn waves(uv: vec2f, dark: f32, m: vec4f, pixel: vec2f) -> vec3f {
     // Screen-space dither keeps long gradients smooth without temporal noise.
     let noise = fract(52.982 * fract(dot(pixel, vec2f(0.06711056, 0.00583715)))) - 0.5;
     return (col + noise) / 255.;
+}
+
+fn spin(q: vec2f, angle: f32) -> vec2f {
+    let c = cos(angle);
+    let s = sin(angle);
+    return vec2f(c * q.x - s * q.y, s * q.x + c * q.y);
+}
+
+// A blurred picture in motion: it turns as a whole, and three smaller copies
+// of it wander over it and turn the other way. The angles start again after
+// a full turn, so only whole multiples of them may be used.
+fn drift(at: vec2f, size: vec2f, m: vec4f, pixel: vec2f) -> vec3f {
+    // The longer side is 1 long.
+    let shape = size / max(max(size.x, size.y), 1.);
+    let q = (at - 0.5) * shape;
+    // Bent a little, so no edge or line of the picture stays straight.
+    let w = q + 0.045 * sin(q.yx * vec2f(5.3, 4.1) + m.zw);
+    // Just large enough that the turning picture always covers the corners.
+    let fit = 0.5 / (length(shape) * 0.5 + 0.065);
+    var col = textureSampleLevel(image, samp, 0.5 + spin(w, m.x) * fit, 0.0).rgb;
+    let mid = array<vec2f, 3>(
+        shape * vec2f(-0.24 + 0.17 * cos(m.z), -0.16 + 0.24 * sin(m.y)),
+        shape * vec2f(0.27 + 0.16 * sin(m.w), 0.20 + 0.22 * cos(m.z)),
+        shape * vec2f(0.05 + 0.33 * sin(m.y), 0.30 * cos(m.w)));
+    let radius = vec3f(0.46, 0.42, 0.30);
+    let angle = vec3f(-m.y, m.z, -m.w) + vec3f(0.6, 2.4, 4.2);
+    for (var i = 0; i < 3; i++) {
+        let d = (w - mid[i]) / radius[i];
+        let cover = smoothstep(1.0, 0.15, length(d)) * 0.85;
+        let copy = textureSampleLevel(image, samp, 0.5 + spin(d, angle[i]) * 0.5, 0.0).rgb;
+        col = mix(col, copy, cover);
+    }
+    // Keeps long gradients smooth, like the waves.
+    let noise = fract(52.982 * fract(dot(pixel, vec2f(0.06711056, 0.00583715)))) - 0.5;
+    return col + noise / 255.;
 }
 
 struct VOut {
@@ -110,6 +146,10 @@ fn fs(in: VOut) -> @location(0) vec4f {
 
     if (s.kind == WAVES) {
         let rgb = waves(in.t, s.color.r, s.color2, p);
+        return vec4f(rgb, 1.) * s.color.a * clip_coverage(s.clip, p) * mask_coverage(s.mask, p);
+    }
+    if (s.kind == DRIFT) {
+        let rgb = drift(in.t, s.rect.zw - s.rect.xy, s.color2, p) * s.color.rgb;
         return vec4f(rgb, 1.) * s.color.a * clip_coverage(s.clip, p) * mask_coverage(s.mask, p);
     }
     if (s.kind == NV12) {

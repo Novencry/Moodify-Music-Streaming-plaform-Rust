@@ -942,3 +942,157 @@ async fn fullscreen_player() {
         app.0.player.stop();
     }
 }
+
+/// Plays a made-up song and looks at the covers behind the main window and
+/// the fullscreen player: they move with its tempo, and slow down on pause.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "plays a song at volume 0 and renders it on a GPU"]
+async fn moving_backgrounds() {
+    use moodify_spotify::local_files::{registry_path, save_registry, LocalFile};
+    // The song is added to the list of local files: never to the real one.
+    assert!(registry_path().starts_with(std::env::temp_dir()), "set LOCALAPPDATA to a temporary folder");
+    const BPM: f32 = 128.;
+    let folder = registry_path().parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("beat.wav");
+    let rate = 22050u32;
+    let samples = (0..rate * 60).flat_map(|i| {
+        let t = i as f32 / rate as f32;
+        let since = (t * BPM / 60.).fract() * 60. / BPM;
+        let kick = (since * 345.).sin() * (-since * 14.).exp() * 0.6;
+        (((kick + (t * 1382.).sin() * 0.05) * 32000.) as i16).to_le_bytes()
+    });
+    let samples: Vec<u8> = samples.collect();
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + samples.len() as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    for v in [1u16, 1] {
+        wav.extend_from_slice(&v.to_le_bytes())
+    }
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * 2).to_le_bytes());
+    for v in [2u16, 16] {
+        wav.extend_from_slice(&v.to_le_bytes())
+    }
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&samples);
+    std::fs::write(&path, wav).unwrap();
+    let file = LocalFile {
+        uri: "spotify:local:Test+Artist:Test:Beat:60".into(),
+        path,
+        title: "A Made-Up Beat".into(),
+        artist: "Test Artist".into(),
+        album: "Test".into(),
+        duration_ms: 60_000,
+    };
+    save_registry(std::slice::from_ref(&file)).unwrap();
+    let mut song = file.as_track();
+    song.art.sources[0].url = "http://127.0.0.1:9/test-cover".into();
+    let text = "[00:00.50]Colors turning slowly\n[00:09.00]Moving with the beat\n[00:20.00]Until it rests";
+
+    let (w, h) = (1600, 900);
+    let mut host = Headless::new(w, h, 1.).unwrap();
+    host.ctx.theme.dark = true;
+    let mut desk = Desk::new(AuthSession::guest());
+    desk.v.restore = None;
+    desk.news = None;
+    desk.updater = Default::default();
+    desk.extra = Default::default();
+    desk.pages.insert(
+        Route::lyrics(&song),
+        Arc::new(Page::Lyrics(lyrics::Lyrics::parse_lrc(text, "Test").unwrap())),
+    );
+    desk.player.send(PlayerCommand::Restore {
+        label: "Test".into(),
+        uri: String::new(),
+        tracks: vec![song.clone()],
+        index: 0,
+        position_ms: 0,
+        volume: 0.,
+    });
+    // Four colors, so that every movement shows.
+    let img = image::RgbaImage::from_fn(300, 300, |x, y| {
+        image::Rgba(match (x < 150, y < 150) {
+            (true, true) => [230, 70, 60, 255],
+            (false, true) => [40, 90, 220, 255],
+            (true, false) => [245, 190, 60, 255],
+            (false, false) => [120, 40, 160, 255],
+        })
+    });
+    let small = image::DynamicImage::ImageRgba8(img.clone()).thumbnail_exact(80, 80).blur(3.2);
+    let cover = (300, 300, img.into_raw(), 0x9f6478, small.to_rgba8().into_raw());
+    desk.jobs.send(Event::Art(song.art.sources[0].url.clone(), Some(cover)));
+    let mut app = Demo(desk, glow(&mut host.ctx));
+    let save = |host: &Headless, name: &str| {
+        if let Some(dir) = std::env::var_os("MOODIFY_SETUP_SHOTS") {
+            image::RgbaImage::from_raw(w, h, host.pixels())
+                .unwrap().save(PathBuf::from(dir).join(format!("moving-{name}.png"))).unwrap();
+        }
+    };
+    /// Draws `seconds` in real time and returns how far the covers moved.
+    async fn run(host: &mut Headless, app: &mut Demo, seconds: f64) -> f64 {
+        let before = app.0.v.drift.time();
+        for _ in 0..(seconds * 30.) as usize {
+            let began = Instant::now();
+            host.step(app, 1. / 30., &[]);
+            tokio::time::sleep(Duration::from_millis(33).saturating_sub(began.elapsed())).await;
+        }
+        app.0.v.drift.time() - before
+    }
+    /// How much two pictures differ, from 0 to 255.
+    fn change(a: &[u8], b: &[u8]) -> f64 {
+        a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / a.len() as f64
+    }
+    run(&mut host, &mut app, 0.7).await;
+    assert_eq!(app.0.audio.volume, 0.);
+    app.0.player.toggle_pause();
+    let until = Instant::now() + Duration::from_secs(10);
+    while app.0.player.tempo(&song.uri).is_none() {
+        assert!(Instant::now() < until, "no tempo: {:?}", app.0.player.snapshot().error);
+        run(&mut host, &mut app, 0.1).await;
+    }
+    let bpm = app.0.player.tempo(&song.uri).unwrap();
+    assert!((bpm - BPM).abs() <= 1.5, "{bpm}");
+    for name in ["main", "fullscreen"] {
+        if name == "fullscreen" {
+            host.step(&mut app, 0.03, &[E::Key(Key::F11)]);
+        }
+        run(&mut host, &mut app, 4.).await;
+        assert_eq!(app.0.in_cinema(), name == "fullscreen");
+        assert!(app.0.audio.is_playing());
+        save(&host, &format!("{name}-1"));
+        let first = host.pixels();
+        let playing = run(&mut host, &mut app, 3.).await;
+        save(&host, &format!("{name}-2"));
+        let second = host.pixels();
+        assert!((playing - 3. * BPM as f64 / 120.).abs() < 0.2, "{playing}");
+        let moved = change(&first, &second);
+        app.0.player.toggle_pause();
+        run(&mut host, &mut app, 4.).await;
+        assert!(!app.0.audio.is_playing());
+        let first = host.pixels();
+        let paused = run(&mut host, &mut app, 3.).await;
+        save(&host, &format!("{name}-paused"));
+        let crept = change(&first, &host.pixels());
+        println!("{name}: moved {playing:.2} ({moved:.2}), paused {paused:.2} ({crept:.2})");
+        assert!(paused > 0.2 && paused < playing * 0.2, "{paused}");
+        assert!(moved > 1. && crept < moved * 0.5, "{moved} {crept}");
+        // What a picture costs when the covers move.
+        let began = Instant::now();
+        for _ in 0..60 {
+            host.step(&mut app, 0.07, &[]);
+        }
+        host.pixels();
+        println!("{name}: {:.2} ms a picture", began.elapsed().as_secs_f64() * 1000. / 60.);
+        app.0.player.toggle_pause();
+    }
+    // Without motion nothing moves.
+    app.0.extra.reduce = true;
+    run(&mut host, &mut app, 1.).await;
+    assert_eq!(run(&mut host, &mut app, 1.).await, 0.);
+    save(&host, "reduced");
+    app.0.player.stop();
+}

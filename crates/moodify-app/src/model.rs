@@ -399,6 +399,7 @@ pub struct View {
     pub media_error: bool,
     pub stage: stage::Stage,
     pub cinema: cinema::Cinema,
+    pub drift: drift::Drift,
     pub loading_done: Option<f64>,
     pub loading_out_from: f32,
     pub loading_since: Option<f64>,

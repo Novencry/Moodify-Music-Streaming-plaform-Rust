@@ -386,7 +386,8 @@ impl Desk {
         }
     }
 
-    /// Blurred artwork under a shade of its own color, with slow glows.
+    /// Blurred artwork, moving as fast as the song, under a shade of its own
+    /// color, with slow glows.
     fn backdrop(&mut self, ui: &mut Ui, area: Rect, glow: ImageId) {
         let now = ui.ctx.time;
         let still = self.extra.reduce;
@@ -420,10 +421,15 @@ impl Desk {
             let side = area.width().max(area.height());
             Rect::from_center_size(area.center(), vec2(side, side) * k)
         };
-        if let Some(old) = old {
+        let turns = (!still && !ui.ctx.software_renderer()).then(|| self.v.drift.turns());
+        if let (Some(turns), Some(old)) = (turns, old) {
+            ui.painter().drift(area, old, turns, tint(1.));
+        } else if let Some(old) = old {
             ui.painter().image(grow(1.1), 0., old, uv, tint(1.));
         }
-        if let Some(new) = image {
+        if let (Some(turns), Some(new)) = (turns, image) {
+            ui.painter().drift(area, new, turns, tint(t));
+        } else if let Some(new) = image {
             let fresh = old.is_none() && t < 1.;
             let k = if fresh { 1.1 } else { 1.06 + 0.04 * t };
             ui.painter().image(grow(k), 0., new, uv, tint(t));
@@ -450,11 +456,10 @@ impl Desk {
         }
         ui.painter().fill(area, 0., Color::black(0.05));
 
-        // Three glows drifting on slow paths that never quite repeat. They are
-        // so soft that a step changes no pixel by a full shade. In between,
-        // only the lyrics and the time bar are drawn again.
-        let step = if self.extra.eco { 0.1 } else { 0.05 };
-        let time = if still { 0. } else { ((now / step).floor() * step) as f32 };
+        // Three glows drifting on slow paths that never quite repeat, in step
+        // with the cover. Between two steps only the lyrics and the time bar
+        // are drawn again.
+        let time = if still { 0. } else { self.v.drift.time() as f32 };
         let lift = |hue: f32, s: f32, v: f32| {
             Color::from_hsv(hue, if gray { sat } else { s }, v)
         };
@@ -477,10 +482,6 @@ impl Desk {
                 color.alpha(alpha),
             );
         }
-        if self.audio.is_playing() && !still {
-            ui.ctx.request_repaint_after(Duration::from_secs_f64(step))
-        }
-
         let c = &mut self.v.cinema;
         let vignette = *c.vignette.get_or_insert_with(|| {
             let mut pixels = Vec::with_capacity(128 * 128 * 4);

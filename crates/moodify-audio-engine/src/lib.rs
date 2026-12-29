@@ -10,7 +10,9 @@ mod pitch;
 pub mod playback;
 mod resample;
 mod spectrum;
+mod tempo;
 pub use spectrum::Spectrum;
+pub use tempo::tempo;
 
 pub use eq::{DspSettings, EqShared, EQ_BANDS, EQ_FREQUENCIES, EQ_MAX_DB};
 pub use ffmpeg::{find_ffmpeg, FfmpegDecoder};

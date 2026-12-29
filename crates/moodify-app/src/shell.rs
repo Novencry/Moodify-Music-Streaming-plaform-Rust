@@ -171,11 +171,27 @@ impl Desk {
                 Some(Page::User(p)) if !p.image.sources.is_empty() => Some(&p.image),
                 _ => None,
             });
+        // The covers in the backgrounds move with the song.
+        let still = self.extra.reduce || ctx.software_renderer();
+        if !still && (!self.extra.plain || self.in_cinema()) {
+            let flow = match &self.audio.now_playing {
+                Some(t) if self.audio.is_playing() => drift::Flow::Playing(self.player.tempo(&t.uri)),
+                Some(_) if self.audio.audio_loading => drift::Flow::Loading,
+                Some(_) => drift::Flow::Paused,
+                None => drift::Flow::Stopped,
+            };
+            let rate = if self.extra.eco { 15. } else { 30. };
+            if let Some(wait) = self.v.drift.step(ctx.time, flow, rate) {
+                ctx.request_repaint_after(Duration::from_secs_f64(wait))
+            }
+        }
+        let turns = (!still).then(|| self.v.drift.turns());
         self.art.wallpaper(
             ctx,
             wall.filter(|_| !self.extra.plain),
             g,
             hint.or(color).unwrap_or(0x9a60ac),
+            turns,
         );
         let film = ctx
             .animate_bool(

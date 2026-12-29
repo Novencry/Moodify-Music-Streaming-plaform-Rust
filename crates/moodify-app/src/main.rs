@@ -6,6 +6,7 @@ mod connect;
 mod credits;
 mod dj;
 mod downloads;
+mod drift;
 mod equalizer;
 mod instance;
 mod media;

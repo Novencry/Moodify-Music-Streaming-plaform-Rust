@@ -103,6 +103,7 @@ const SPRITE: u32 = 2;
 const IMAGE: u32 = 3;
 const NV12: u32 = 7;
 const WAVES: u32 = 8;
+const DRIFT: u32 = 9;
 const ARC: u32 = 4;
 const LINE: u32 = 5;
 
@@ -418,6 +419,24 @@ impl Painter<'_> {
         s.uv = [0., 0., 1., 1.];
         s.color2 = motion;
         self.push(s, ANY_IMAGE);
+    }
+
+    /// Fills `rect` with a blurred picture in motion: copies of it turn and
+    /// wander across each other. `turns` are the angles of four movements;
+    /// keep each between 0 and a full turn. The picture is multiplied by
+    /// `tint`. Without a GPU it stands still.
+    pub fn drift(&mut self, rect: Rect, image: ImageId, turns: [f32; 4], tint: Color) {
+        if self.paint.software {
+            return self.image(rect, 0.0, image, Rect::from_min_size(vec2(0.0, 0.0), vec2(1.0, 1.0)), tint);
+        }
+        let mut s = self.base(rect, tint);
+        if s.color[3] <= 0.0 {
+            return;
+        }
+        s.kind = DRIFT;
+        s.uv = [0., 0., 1., 1.];
+        s.color2 = turns;
+        self.push(s, image);
     }
 
     /// Displays a part of a streamed NV12 surface: `crop` is left, top, right

@@ -15,7 +15,7 @@ const MAX_AUTO_SKIPS: u8 = 8;
 fn license_restricted(err: &SpotifyError) -> bool {
     matches!(err, SpotifyError::Status { status, .. } if *status == 403)
 }
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -180,6 +180,9 @@ struct Shared {
     state: Mutex<Arc<PlayerState>>,
     /// What to call at the next change, see [`Player::on_change`].
     change: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Beats per minute of the songs that were played, by uri. `None` while a
+    /// song is being measured and for one without a beat.
+    tempos: Mutex<HashMap<String, Option<f32>>>,
 }
 
 impl Shared {
@@ -193,6 +196,25 @@ impl Shared {
         if let Some(call) = change {
             call()
         }
+    }
+
+    /// Measures the tempo of a song on a thread of its own, once.
+    fn measure(self: &Arc<Self>, uri: &str, path: std::path::PathBuf) {
+        let mut tempos = self.tempos.lock().unwrap_or_else(|e| e.into_inner());
+        if tempos.contains_key(uri) {
+            return;
+        }
+        tempos.insert(uri.to_owned(), None);
+        drop(tempos);
+        let (shared, uri) = (self.clone(), uri.to_owned());
+        std::thread::spawn(move || {
+            let bpm = open_file(&path, 0, None)
+                .ok()
+                .and_then(|mut song| moodify_audio_engine::tempo(&mut *song));
+            if bpm.is_some() {
+                shared.tempos.lock().unwrap_or_else(|e| e.into_inner()).insert(uri, bpm);
+            }
+        });
     }
 }
 
@@ -311,6 +333,13 @@ impl Player {
 
     pub fn equalizer(&self) -> &EqShared {
         &self.eq
+    }
+
+    /// Beats per minute of a song this player has played, soon after it
+    /// starts. `None` for live radio, songs on other devices and speech.
+    pub fn tempo(&self, uri: &str) -> Option<f32> {
+        let tempos = self.shared.tempos.lock().unwrap_or_else(|e| e.into_inner());
+        tempos.get(uri).copied().flatten()
     }
 
     pub fn toggle_shuffle(&self) {
@@ -1491,6 +1520,7 @@ impl Engine {
         let Some((path, format, from_youtube)) = self.on_disk(&track) else {
             return;
         };
+        self.shared.measure(&track.uri, path.clone());
         let (tx, rx) = mpsc::channel();
         let duration_ms = track.duration_ms;
         std::thread::spawn(move || {
@@ -1548,7 +1578,10 @@ impl Engine {
     /// EQ chain in the output callback.
     fn play_file_source(&mut self, track: Track, path: std::path::PathBuf, format: u32) {
         match open_file(&path, track.duration_ms, self.loudness()) {
-            Ok(audio) => self.play_stream(track, format, audio),
+            Ok(audio) => {
+                self.shared.measure(&track.uri, path);
+                self.play_stream(track, format, audio)
+            }
             Err(e) => self.fail(format!("Decode error: {e}")),
         }
     }
@@ -1754,6 +1787,11 @@ impl Engine {
             };
             match decoded {
                 Ok(audio) => {
+                    if self.cache.open(&track.uri).is_some() {
+                        if let Some(path) = self.cache.path_for_uri(&track.uri) {
+                            self.shared.measure(&track.uri, path)
+                        }
+                    }
                     // Loudnorm decodes the cache file instead, where the
                     // song has just been written.
                     let file = match self.loudness() {
