@@ -1096,3 +1096,270 @@ async fn moving_backgrounds() {
     save(&host, "reduced");
     app.0.player.stop();
 }
+
+/// The song's video takes the place of the cover in the fullscreen player,
+/// stands still on pause, and can be switched off there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "renders the fullscreen player with a made-up Canvas on a GPU"]
+async fn fullscreen_canvas() {
+    assert!(
+        moodify_spotify::user_data::data_dir().starts_with(std::env::temp_dir()),
+        "set LOCALAPPDATA to a temporary folder"
+    );
+    /// As if the song were playing; nothing is.
+    struct Playing(Demo, bool);
+    impl App for Playing {
+        fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
+            let Demo(desk, glow) = &mut self.0;
+            desk.tick(ctx);
+            let mut audio = (*desk.audio).clone();
+            (audio.playing, audio.paused) = (self.1, !self.1);
+            desk.audio = Arc::new(audio);
+            desk.shell(ctx, *glow);
+        }
+    }
+    let song = Track {
+        uri: "spotify:track:0000000000000000000000".into(),
+        title: "A Made-Up Song".into(),
+        artist_names: "Test Artist".into(),
+        duration_ms: 60_000,
+        playable: true,
+        ..Default::default()
+    };
+    let text = "[00:04.00]This is the first test line\n[00:08.00]The video moves beside it\n[00:12.00]One more line";
+    // A bright bar moving down over a dark picture.
+    let (vw, vh) = (288usize, 512usize);
+    let frames: Vec<_> = (0..32)
+        .map(|n| {
+            let mut px = vec![40u8; vw * vh];
+            px[n * 16 * vw..(n + 1) * 16 * vw].fill(220);
+            px.extend((0..vw * vh / 2).map(|i| if i % 2 == 0 { 170 } else { 90 }));
+            Arc::new(px)
+        })
+        .collect();
+    for (w, h, size) in [(1920, 1080, ""), (1366, 768, "-laptop"), (760, 540, "-small")] {
+        let mut host = Headless::new(w, h, 1.).unwrap();
+        host.ctx.theme.dark = true;
+        let mut desk = Desk::new(AuthSession::guest());
+        desk.v.restore = None;
+        desk.news = None;
+        desk.updater = Default::default();
+        desk.extra = Default::default();
+        desk.extra.canvas = true;
+        desk.jobs.guest = false;
+        desk.pages.insert(
+            Route::lyrics(&song),
+            Arc::new(Page::Lyrics(lyrics::Lyrics::parse_lrc(text, "Test").unwrap())),
+        );
+        desk.player.send(PlayerCommand::Restore {
+            label: "Test".into(),
+            uri: String::new(),
+            tracks: vec![song.clone()],
+            index: 0,
+            position_ms: 9_000,
+            volume: 0.,
+        });
+        let mut app = Playing(Demo(desk, glow(&mut host.ctx)), true);
+        let save = |host: &Headless, name: &str| {
+            if let Some(dir) = std::env::var_os("MOODIFY_SETUP_SHOTS") {
+                image::RgbaImage::from_raw(w, h, host.pixels())
+                    .unwrap().save(PathBuf::from(dir).join(format!("canvas-{name}{size}.png"))).unwrap();
+            }
+        };
+        async fn wait(host: &mut Headless, app: &mut Playing, steps: usize) {
+            for _ in 0..steps {
+                host.step(app, 0.04, &[]);
+                tokio::time::sleep(Duration::from_millis(8)).await;
+            }
+        }
+        wait(&mut host, &mut app, 20).await;
+        host.step(&mut app, 0.04, &[E::Key(Key::F11)]);
+        // No video yet: the cover is there.
+        wait(&mut host, &mut app, 30).await;
+        assert!(app.0 .0.in_cinema() && !app.0 .0.movie.ready());
+        save(&host, "before");
+        let load = |host: &Headless, app: &mut Playing| {
+            let film = film::Film::of(frames.clone(), vw as u32, vh as u32, 24.).unwrap();
+            let movie = &mut app.0 .0.movie;
+            assert_eq!(movie.uri, song.uri);
+            // Any answer to the real question comes too late.
+            movie.next_token();
+            movie.meta_loaded(canvas::CanvasInfo::default());
+            movie.video_loaded(host.ctx.time, Default::default(), film);
+        };
+        load(&host, &mut app);
+        wait(&mut host, &mut app, 40).await;
+        save(&host, "playing");
+        // Where the video belongs: the left half, above the title.
+        let bright = |host: &Headless| {
+            let (px, mid) = (host.pixels(), w as usize / 4);
+            (60..h as usize * 6 / 10)
+                .filter(|y| px[(y * w as usize + mid) * 4 + 1] > 150)
+                .collect::<Vec<_>>()
+        };
+        let shows = h > 700;
+        assert_eq!(app.0 .0.v.cinema.canvas_fits, shows);
+        let one = bright(&host);
+        wait(&mut host, &mut app, 6).await;
+        let two = bright(&host);
+        if shows {
+            assert!(!one.is_empty() && !two.is_empty() && one != two, "{one:?} {two:?}");
+        }
+        // Paused: the picture stands still.
+        app.1 = false;
+        wait(&mut host, &mut app, 4).await;
+        let one = bright(&host);
+        wait(&mut host, &mut app, 12).await;
+        if shows {
+            assert_eq!(one, bright(&host));
+        }
+        assert!(app.0 .0.movie.ready());
+        save(&host, "paused");
+        if shows {
+            // The video is blue, the rest is not. With the title it is as far
+            // from the top as from the bottom, in the middle of the left half.
+            let px = host.pixels();
+            let blue = |x: usize, y: usize| {
+                let p = &px[(y * w as usize + x) * 4..][..3];
+                p[2] > 90 && p[0] < 60 && p[2] as i32 - p[0] as i32 > 60
+            };
+            let (cw, ch) = (w as usize, h as usize);
+            let row: Vec<_> = (0..cw).filter(|&x| blue(x, ch / 2 - 60)).collect();
+            let (l, r) = (row[0], row[row.len() - 1]);
+            let half = 36 + (cw - 72 - 24) / 4;
+            assert!(((l + r) / 2).abs_diff(half) <= 2, "from {l} to {r}");
+            let top = (0..ch).find(|&y| blue(half, y)).unwrap();
+            let end = (0..ch).rev().find(|&y| {
+                (cw * 15 / 100..cw * 35 / 100).any(|x| px[(y * cw + x) * 4] > 170)
+            });
+            let below = ch - end.unwrap();
+            assert!(top.abs_diff(below) <= 24, "{top} above, {below} below");
+        }
+        app.1 = true;
+        let began = Instant::now();
+        for _ in 0..60 {
+            host.step(&mut app, 0.05, &[]);
+        }
+        host.pixels();
+        println!("{w}x{h}: {:.2} ms a picture", began.elapsed().as_secs_f64() * 1000. / 60.);
+        // The button at the top right goes back to the cover, and again.
+        let button = vec2(w as f32 - 36. - 16., 14. + 16.);
+        for on in [false, true] {
+            // The controls come back when the mouse moves.
+            host.step(&mut app, 0.04, &[E::PointerMoved(button - vec2(1., 0.))]);
+            host.step(&mut app, 0.04, &[E::PointerMoved(button)]);
+            wait(&mut host, &mut app, 15).await;
+            if !on {
+                save(&host, "controls");
+            }
+            host.step(&mut app, 0.04, &[E::PointerDown]);
+            host.step(&mut app, 0.04, &[E::PointerUp]);
+            wait(&mut host, &mut app, 40).await;
+            if !shows {
+                // No room for the video, so no button for it either.
+                assert!(app.0 .0.extra.canvas);
+                continue;
+            }
+            assert_eq!(app.0 .0.extra.canvas, on);
+            assert!(!app.0 .0.movie.ready(), "the video is given back");
+            if !on {
+                save(&host, "off");
+            }
+        }
+        load(&host, &mut app);
+        wait(&mut host, &mut app, 30).await;
+        // Leaving the view stops the video as well.
+        host.step(&mut app, 0.04, &[E::Key(Key::Escape)]);
+        wait(&mut host, &mut app, 50).await;
+        assert!(!app.0 .0.v.fullscreen && !app.0 .0.movie.ready());
+        app.0 .0.player.stop();
+    }
+}
+
+/// After a fresh install the Canvas switch does what it shows, and a request
+/// that stalls does not have to be helped by switching it off and on.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "renders the fullscreen player on a GPU"]
+async fn canvas_switch() {
+    let root = user_data::data_dir();
+    assert!(root.starts_with(std::env::temp_dir()), "set LOCALAPPDATA to a temporary folder");
+    let _ = std::fs::remove_file(session::extras_path());
+    // Takes the request and never answers, like a connection that died.
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/canvas.mp4", server.local_addr().unwrap());
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = asked.clone();
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((c, _)) = server.accept().await {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            open.push(c);
+        }
+    });
+    let asked = || asked.load(std::sync::atomic::Ordering::Relaxed);
+    let song = Track {
+        uri: "spotify:track:0000000000000000000000".into(),
+        title: "A Made-Up Song".into(),
+        duration_ms: 60_000,
+        playable: true,
+        ..Default::default()
+    };
+    async fn wait(host: &mut Headless, app: &mut Demo, seconds: f64) {
+        let start = Instant::now();
+        while start.elapsed().as_secs_f64() < seconds {
+            host.step(app, 0.03, &[]);
+            tokio::time::sleep(Duration::from_millis(28)).await;
+        }
+    }
+    for guest in [true, false] {
+        let mut host = Headless::new(1366, 768, 1.).unwrap();
+        host.ctx.theme.dark = true;
+        let mut desk = Desk::new(AuthSession::guest());
+        assert!(desk.extra.canvas, "on after a fresh install");
+        desk.v.restore = None;
+        desk.news = None;
+        desk.updater = Default::default();
+        desk.jobs.guest = guest;
+        desk.player.send(PlayerCommand::Restore {
+            label: "Test".into(),
+            uri: String::new(),
+            tracks: vec![song.clone()],
+            index: 0,
+            position_ms: 9_000,
+            volume: 0.,
+        });
+        let mut app = Demo(desk, glow(&mut host.ctx));
+        wait(&mut host, &mut app, 0.8).await;
+        host.step(&mut app, 0.04, &[E::Key(Key::F11)]);
+        wait(&mut host, &mut app, 0.6).await;
+        assert!(app.0.in_cinema());
+        assert_eq!(app.0.movie.uri, song.uri);
+        if guest {
+            // Nothing is asked for, and the settings say why.
+            assert!(app.0.no_canvas(&host.ctx).is_some());
+            assert_eq!(app.0.movie.available, Some(false));
+            continue;
+        }
+        assert!(app.0.no_canvas(&host.ctx).is_none());
+        assert!(app.0.movie.meta_failures > 0, "it asked without being switched");
+        let info = canvas::CanvasInfo { url: Some(url.clone()), ..Default::default() };
+        app.0.movie.next_token();
+        app.0.movie.meta_task = None;
+        app.0.movie.meta_loaded(info);
+        // The first request stalls; the next ones follow by themselves.
+        let start = Instant::now();
+        while app.0.movie.available == Some(true) && start.elapsed().as_secs() < 25 {
+            wait(&mut host, &mut app, 0.1).await;
+        }
+        assert_eq!((asked(), app.0.movie.available), (3, Some(false)));
+        // Given up for this song: off and on begins again.
+        app.0.extra.canvas = false;
+        wait(&mut host, &mut app, 0.2).await;
+        assert_eq!((app.0.movie.available, app.0.movie.meta_failures), (None, 0));
+        assert!(app.0.movie.meta_task.is_none());
+        app.0.extra.canvas = true;
+        wait(&mut host, &mut app, 0.4).await;
+        assert!(app.0.movie.meta_failures > 0 || app.0.movie.meta_task.is_some());
+        app.0.player.stop();
+    }
+}

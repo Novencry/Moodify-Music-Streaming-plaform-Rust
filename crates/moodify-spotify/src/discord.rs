@@ -8,6 +8,7 @@
 
 use crate::{catalog::Track, user_data::data_dir};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::fs;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{
@@ -15,7 +16,7 @@ use std::sync::{
     Arc,
 };
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Default)]
 pub struct DiscordActivity {
@@ -165,7 +166,7 @@ pub fn spawn() -> Option<DiscordPresence> {
 
 /// Performs only the IPC handshake (for diagnostics / CLI tests).
 pub fn test_handshake(client_id: &str) -> bool {
-    imp::connect_and_handshake(client_id.trim()).is_some()
+    greet(client_id.trim()).is_some()
 }
 
 /// Starts Rich Presence with an explicit client id (used by tests/CLI).
@@ -174,7 +175,7 @@ pub fn spawn_with_client_id(client_id: &str, asset: Option<String>) -> DiscordPr
     let client_id = client_id.trim().to_string();
     let connected = Arc::new(AtomicBool::new(false));
     let status = connected.clone();
-    thread::spawn(move || run_loop(client_id, asset, rx, status));
+    thread::spawn(move || run_loop(client_id, asset, rx, status, imp::open));
     DiscordPresence { tx, connected }
 }
 
@@ -243,139 +244,212 @@ fn set_activity_json(
     })
 }
 
+/// Discord answers an app that connects again soon after its last connection
+/// only after about 25 seconds. Hanging up earlier starts that over, and the
+/// status never appears.
+const PATIENCE: Duration = Duration::from_secs(90);
+/// Discord takes five updates in 20 seconds and holds back the answers to more.
+const UPDATES: usize = 5;
+const UPDATES_IN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
+const OPEN_AGAIN: Duration = Duration::from_secs(2);
+const GREET_AGAIN: Duration = Duration::from_secs(15);
+
+/// Keeps one connection for as long as it lasts and shows the newest activity
+/// on it. Ends when the last `DiscordPresence` is gone.
 fn run_loop(
     client_id: String,
     asset: Option<String>,
     rx: Receiver<Option<DiscordActivity>>,
     status: Arc<AtomicBool>,
+    open: impl Fn(usize) -> Option<imp::Pipe>,
 ) {
-    let mut conn: Option<imp::Pipe> = None;
-    let mut pending: Option<Option<DiscordActivity>> = None;
+    struct Talk {
+        link: Link,
+        since: Instant,
+        ready: bool,
+    }
+    let mut talk: Option<Talk> = None;
+    let mut wanted: Option<DiscordActivity> = None;
+    // The newest activity has not been sent yet.
+    let mut unsent = false;
+    let mut waiting: Option<Value> = None;
+    let mut sent: VecDeque<Instant> = VecDeque::new();
+    let mut retry = Instant::now();
+    let mut first = 0;
     let mut nonce = 1u64;
-    let mut last = None;
     loop {
-        status.store(conn.is_some(), Ordering::Relaxed);
-        if conn.is_none() {
-            // A disconnected Discord must not leave a retry thread alive after
-            // sign-out or publish stale activity when Discord finally starts.
-            loop {
-                match rx.try_recv() {
-                    Ok(activity) => pending = Some(activity),
-                    Err(mpsc::TryRecvError::Disconnected) => return,
-                    Err(mpsc::TryRecvError::Empty) => break,
+        // Answers are looked for more often while one is expected.
+        let expecting = waiting.is_some() || talk.as_ref().is_some_and(|t| !t.ready);
+        let nap = if expecting {
+            Duration::from_millis(100)
+        } else if unsent {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(2)
+        };
+        match rx.recv_timeout(nap) {
+            Ok(mut newest) => {
+                while let Ok(newer) = rx.try_recv() {
+                    newest = newer;
                 }
+                wanted = newest;
+                unsent = true;
             }
-            let msg = match pending.take() {
-                Some(m) => Some(m),
-                None => match rx.recv_timeout(Duration::from_secs(2)) {
-                    Ok(m) => Some(m),
-                    Err(mpsc::RecvTimeoutError::Timeout) => None,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                },
-            };
-            if let Some(m) = msg {
-                last = m.clone();
-                if m.is_none() {
-                    continue;
-                }
-                match imp::connect_and_handshake(&client_id) {
-                    Some(pipe) => {
-                        conn = Some(pipe);
-                        if send_activity(
-                            conn.as_mut().unwrap(),
-                            pid(),
-                            m.as_ref(),
-                            asset.as_deref(),
-                            &mut nonce,
-                        )
-                        .is_err()
-                        {
-                            conn = None;
-                            pending = Some(m);
-                            thread::sleep(Duration::from_secs(5));
-                        }
-                    }
-                    None => {
-                        pending = Some(m);
-                        thread::sleep(Duration::from_millis(1000));
-                    }
-                }
-            }
-            continue;
-        }
-        if let Some(m) = pending.take() {
-            if send_activity(
-                conn.as_mut().unwrap(),
-                pid(),
-                m.as_ref(),
-                asset.as_deref(),
-                &mut nonce,
-            )
-            .is_err()
-            {
-                conn = None;
-                pending = Some(m);
-            }
-            continue;
-        }
-        let pipe = conn.as_mut().unwrap();
-        match rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(mut m) => {
-                while let Ok(latest) = rx.try_recv() {
-                    m = latest;
-                }
-                last = m.clone();
-                if send_activity(pipe, pid(), m.as_ref(), asset.as_deref(), &mut nonce).is_err() {
-                    conn = None;
-                    pending = Some(m);
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if !pipe.is_connected() {
-                    conn = None;
-                    pending = Some(last.clone());
-                } else {
-                    pipe.drain_available();
-                }
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = send_activity(pipe, pid(), None, asset.as_deref(), &mut nonce);
+                if let Some(t) = talk.as_mut().filter(|t| t.ready) {
+                    let clear = set_activity_json(pid(), None, asset.as_deref(), nonce);
+                    let _ = t.link.send(1, &clear);
+                }
+                status.store(false, Ordering::Relaxed);
                 return;
             }
         }
+        let now = Instant::now();
+        if talk.is_none() {
+            // Nothing to show needs no connection.
+            if wanted.is_none() || now < retry {
+                continue;
+            }
+            retry = now + OPEN_AGAIN;
+            let found = (0..10).map(|n| (first + n) % 10).find_map(|n| Some((n, open(n)?)));
+            let Some((n, pipe)) = found else { continue };
+            // Another Discord, if this one never answers.
+            first = n + 1;
+            let mut link = Link::new(pipe);
+            if link.send(0, &json!({ "v": 1, "client_id": client_id })).is_err() {
+                continue;
+            }
+            talk = Some(Talk {
+                link,
+                since: now,
+                ready: false,
+            });
+            unsent = true;
+        }
+        let Some(t) = &mut talk else { continue };
+        let mut lost = false;
+        loop {
+            match t.link.next(Duration::ZERO) {
+                Ok(None) => break,
+                Ok(Some((3, ping))) => lost |= t.link.write(4, &ping).is_err(),
+                Ok(Some((1, bytes))) if !t.ready => {
+                    if ready(&bytes) {
+                        t.ready = true;
+                        first = 0;
+                    } else {
+                        lost = true;
+                    }
+                }
+                Ok(Some((1, bytes))) => {
+                    let reply = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                    let answer = waiting.as_ref().and_then(|w| accepted(&reply, w));
+                    if let Some(ok) = answer {
+                        let shown = !waiting.take().unwrap()["args"]["activity"].is_null();
+                        status.store(ok && shown, Ordering::Relaxed);
+                        if !ok && shown && !unsent {
+                            // Rather nothing than the song before this one.
+                            wanted = None;
+                            unsent = true;
+                        }
+                    }
+                }
+                _ => lost = true,
+            }
+            if lost {
+                break;
+            }
+        }
+        if !lost && t.ready && unsent {
+            while sent.front().is_some_and(|at| now - *at >= UPDATES_IN) {
+                sent.pop_front();
+            }
+            if sent.len() < UPDATES {
+                let msg = set_activity_json(pid(), wanted.as_ref(), asset.as_deref(), nonce);
+                nonce = nonce.wrapping_add(1);
+                lost = t.link.send(1, &msg).is_err();
+                sent.push_back(now);
+                unsent = false;
+                waiting = Some(msg);
+            }
+        }
+        if lost || !t.ready && now - t.since >= PATIENCE {
+            retry = now + if t.ready { OPEN_AGAIN } else { GREET_AGAIN };
+            talk = None;
+            waiting = None;
+            sent.clear();
+            unsent = wanted.is_some();
+            status.store(false, Ordering::Relaxed);
+        }
     }
+}
+
+/// Reads and writes whole messages.
+struct Link {
+    pipe: imp::Pipe,
+    /// The start of a message that has not arrived completely.
+    inbox: Vec<u8>,
+}
+
+impl Link {
+    fn new(pipe: imp::Pipe) -> Self {
+        Self {
+            pipe,
+            inbox: Vec::new(),
+        }
+    }
+
+    fn send(&mut self, op: u32, message: &Value) -> Result<(), ()> {
+        self.write(op, message.to_string().as_bytes())
+    }
+
+    fn write(&mut self, op: u32, payload: &[u8]) -> Result<(), ()> {
+        let mut frame = Vec::with_capacity(8 + payload.len());
+        frame.extend_from_slice(&op.to_le_bytes());
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(payload);
+        self.pipe.write_all(&frame)
+    }
+
+    /// The next message, if it arrives in time. `Err`: the connection is gone.
+    fn next(&mut self, wait: Duration) -> Result<Option<(u32, Vec<u8>)>, ()> {
+        let until = Instant::now() + wait;
+        loop {
+            if let Some(head) = self.inbox.first_chunk::<8>() {
+                let op = u32::from_le_bytes(head[..4].try_into().unwrap());
+                let len = u32::from_le_bytes(head[4..].try_into().unwrap()) as usize;
+                if len > 1024 * 1024 {
+                    return Err(());
+                }
+                if self.inbox.len() >= 8 + len {
+                    let rest = self.inbox.split_off(8 + len);
+                    let mut frame = std::mem::replace(&mut self.inbox, rest);
+                    return Ok(Some((op, frame.split_off(8))));
+                }
+            }
+            let mut buf = [0; 4096];
+            let got = self.pipe.read_some(&mut buf)?;
+            self.inbox.extend_from_slice(&buf[..got]);
+            if got == 0 {
+                if Instant::now() >= until {
+                    return Ok(None);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+/// Connects and waits for Discord to say hello.
+fn greet(client_id: &str) -> Option<Link> {
+    let mut link = Link::new((0..10).find_map(imp::open)?);
+    link.send(0, &json!({ "v": 1, "client_id": client_id })).ok()?;
+    let (op, bytes) = link.next(Duration::from_secs(40)).ok()??;
+    (op == 1 && ready(&bytes)).then_some(link)
 }
 
 fn pid() -> u32 {
     std::process::id()
-}
-
-fn send_activity(
-    pipe: &mut imp::Pipe,
-    pid: u32,
-    activity: Option<&DiscordActivity>,
-    asset: Option<&str>,
-    nonce: &mut u64,
-) -> Result<Value, ()> {
-    let msg = set_activity_json(pid, activity, asset, *nonce);
-    *nonce = nonce.wrapping_add(1);
-    let data = serde_json::to_vec(&msg).map_err(|_| ())?;
-    pipe.write_frame(1, &data).map_err(|_| ())?;
-    // A successful pipe write does not mean Discord accepted the activity.
-    for _ in 0..5 {
-        let (op, bytes) = pipe.read_frame(Duration::from_secs(2)).ok_or(())?;
-        match op {
-            3 => pipe.write_frame(4, &bytes)?,
-            1 => {
-                let v: Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
-                if let Some(ok) = accepted(&v, &msg) {
-                    return if ok { Ok(v) } else { Err(()) };
-                }
-            }
-            _ => return Err(()),
-        }
-    }
-    Err(())
 }
 
 fn ready(payload: &[u8]) -> bool {
@@ -393,7 +467,6 @@ fn accepted(reply: &Value, request: &Value) -> Option<bool> {
 mod imp {
     use std::ffi::c_void;
     use std::ptr;
-    use std::time::Duration;
 
     type Handle = *mut c_void;
     const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
@@ -452,15 +525,7 @@ mod imp {
     }
 
     impl Pipe {
-        pub fn write_frame(&mut self, op: u32, payload: &[u8]) -> Result<(), ()> {
-            let mut header = [0u8; 8];
-            header[0..4].copy_from_slice(&op.to_le_bytes());
-            header[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-            self.write_all(&header)?;
-            self.write_all(payload)
-        }
-
-        fn write_all(&mut self, mut data: &[u8]) -> Result<(), ()> {
+        pub fn write_all(&mut self, mut data: &[u8]) -> Result<(), ()> {
             while !data.is_empty() {
                 let mut written = 0u32;
                 let ok = unsafe {
@@ -480,122 +545,48 @@ mod imp {
             Ok(())
         }
 
-        /// Reads a complete frame if one is available, otherwise `None`.
-        pub fn read_frame(&mut self, timeout: Duration) -> Option<(u32, Vec<u8>)> {
-            let mut header = [0u8; 8];
-            if !self.read_exact_timeout(&mut header, timeout) {
-                return None;
-            }
-            let op = u32::from_le_bytes(header[0..4].try_into().ok()?);
-            let len = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
-            if len > 1024 * 1024 {
-                return None;
-            }
-            let mut payload = vec![0u8; len];
-            if len > 0 && !self.read_exact_timeout(&mut payload, timeout) {
-                return None;
-            }
-            Some((op, payload))
-        }
-
-        fn read_exact_timeout(&mut self, buf: &mut [u8], timeout: Duration) -> bool {
-            let start = std::time::Instant::now();
-            let mut got = 0usize;
-            while got < buf.len() {
-                let mut avail = 0u32;
-                let peeked = unsafe {
-                    PeekNamedPipe(
-                        self.handle,
-                        ptr::null_mut(),
-                        0,
-                        ptr::null_mut(),
-                        &mut avail,
-                        ptr::null_mut(),
-                    )
-                };
-                if peeked == 0 {
-                    return false;
-                }
-                if avail > 0 {
-                    let mut read = 0u32;
-                    let want = ((buf.len() - got) as u32).min(avail);
-                    let ok = unsafe {
-                        ReadFile(
-                            self.handle,
-                            buf[got..].as_mut_ptr(),
-                            want,
-                            &mut read,
-                            ptr::null_mut(),
-                        )
-                    };
-                    if ok == 0 || read == 0 {
-                        return false;
-                    }
-                    got += read as usize;
-                    continue;
-                }
-                if start.elapsed() > timeout {
-                    return false;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            true
-        }
-
-        pub fn is_connected(&mut self) -> bool {
-            let mut avail = 0u32;
+        /// Reads what is there without waiting. `Err`: the other side is gone.
+        pub fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+            let mut there = 0u32;
             let ok = unsafe {
                 PeekNamedPipe(
                     self.handle,
                     ptr::null_mut(),
                     0,
                     ptr::null_mut(),
-                    &mut avail,
+                    &mut there,
                     ptr::null_mut(),
                 )
             };
-            ok != 0
-        }
-
-        pub fn drain_available(&mut self) {
-            while self.is_connected() {
-                let mut avail = 0u32;
-                let ok = unsafe {
-                    PeekNamedPipe(
-                        self.handle,
-                        ptr::null_mut(),
-                        0,
-                        ptr::null_mut(),
-                        &mut avail,
-                        ptr::null_mut(),
-                    )
-                };
-                if ok == 0 || avail == 0 {
-                    return;
-                }
-                let mut buf = [0u8; 2048];
-                let mut read = 0u32;
-                let ok = unsafe {
-                    ReadFile(
-                        self.handle,
-                        buf.as_mut_ptr(),
-                        buf.len() as u32,
-                        &mut read,
-                        ptr::null_mut(),
-                    )
-                };
-                if ok == 0 || read == 0 {
-                    return;
-                }
+            if ok == 0 {
+                return Err(());
             }
+            if there == 0 {
+                return Ok(0);
+            }
+            let mut read = 0u32;
+            let ok = unsafe {
+                ReadFile(
+                    self.handle,
+                    buf.as_mut_ptr(),
+                    there.min(buf.len() as u32),
+                    &mut read,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 || read == 0 {
+                return Err(());
+            }
+            Ok(read as usize)
         }
     }
 
-    fn open_pipe(index: usize) -> Option<Pipe> {
-        let path: Vec<u16> = format!("\\\\.\\pipe\\discord-ipc-{index}")
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+    pub fn open(index: usize) -> Option<Pipe> {
+        open_path(&format!("\\\\.\\pipe\\discord-ipc-{index}"))
+    }
+
+    pub fn open_path(path: &str) -> Option<Pipe> {
+        let path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
         let handle = unsafe {
             CreateFileW(
                 path.as_ptr(),
@@ -613,35 +604,13 @@ mod imp {
             Some(Pipe { handle })
         }
     }
-
-    pub fn connect_and_handshake(client_id: &str) -> Option<Pipe> {
-        for index in 0..10 {
-            let Some(mut pipe) = open_pipe(index) else {
-                continue;
-            };
-            let handshake = serde_json::json!({ "v": 1, "client_id": client_id }).to_string();
-            if pipe.write_frame(0, handshake.as_bytes()).is_err() {
-                continue;
-            }
-            let Some((op, payload)) = pipe.read_frame(Duration::from_secs(2)) else {
-                continue;
-            };
-            if op != 1 {
-                continue;
-            }
-            if super::ready(&payload) {
-                return Some(pipe);
-            }
-        }
-        None
-    }
 }
 
 #[cfg(unix)]
 mod imp {
     use std::io::{ErrorKind, Read, Write};
     use std::os::unix::net::UnixStream;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     pub struct Pipe {
@@ -649,62 +618,31 @@ mod imp {
     }
 
     impl Pipe {
-        pub fn write_frame(&mut self, op: u32, payload: &[u8]) -> Result<(), ()> {
-            let mut header = [0u8; 8];
-            header[0..4].copy_from_slice(&op.to_le_bytes());
-            header[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-            let _ = self.stream.set_write_timeout(Some(Duration::from_secs(2)));
-            self.stream.write_all(&header).map_err(|_| ())?;
-            self.stream.write_all(payload).map_err(|_| ())
+        pub fn write_all(&mut self, data: &[u8]) -> Result<(), ()> {
+            self.stream.set_nonblocking(false).map_err(|_| ())?;
+            self.stream.write_all(data).map_err(|_| ())
         }
 
-        pub fn read_frame(&mut self, timeout: Duration) -> Option<(u32, Vec<u8>)> {
-            let _ = self
-                .stream
-                .set_read_timeout(Some(timeout.max(Duration::from_millis(10))));
-            let mut header = [0u8; 8];
-            self.stream.read_exact(&mut header).ok()?;
-            let op = u32::from_le_bytes(header[0..4].try_into().ok()?);
-            let len = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
-            if len > 1024 * 1024 {
-                return None;
+        /// Reads what is there without waiting. `Err`: the other side is gone.
+        pub fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+            self.stream.set_nonblocking(true).map_err(|_| ())?;
+            match self.stream.read(buf) {
+                Ok(0) => Err(()),
+                Ok(n) => Ok(n),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(0),
+                Err(_) => Err(()),
             }
-            let mut payload = vec![0u8; len];
-            if len > 0 && self.stream.read_exact(&mut payload).is_err() {
-                return None;
-            }
-            Some((op, payload))
         }
+    }
 
-        pub fn is_connected(&mut self) -> bool {
-            if self.stream.set_nonblocking(true).is_err() {
-                return false;
-            }
-            let mut probe = [0u8; 1];
-            let alive = match self.stream.read(&mut probe) {
-                Ok(0) => false,
-                Ok(_) => true,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => true,
-                Err(_) => false,
-            };
-            let _ = self.stream.set_nonblocking(false);
-            alive
-        }
+    pub fn open(index: usize) -> Option<Pipe> {
+        socket_paths(index).iter().find_map(|path| open_path(path))
+    }
 
-        pub fn drain_available(&mut self) {
-            if self.stream.set_nonblocking(true).is_err() {
-                return;
-            }
-            let mut buf = [0u8; 2048];
-            loop {
-                match self.stream.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(_) => continue,
-                    Err(_) => break,
-                }
-            }
-            let _ = self.stream.set_nonblocking(false);
-        }
+    pub fn open_path(path: impl AsRef<Path>) -> Option<Pipe> {
+        let stream = UnixStream::connect(path).ok()?;
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        Some(Pipe { stream })
     }
 
     fn socket_paths(index: usize) -> Vec<PathBuf> {
@@ -734,53 +672,22 @@ mod imp {
         dirs.dedup();
         dirs.into_iter().map(|d| d.join(&name)).collect()
     }
-
-    pub fn connect_and_handshake(client_id: &str) -> Option<Pipe> {
-        for index in 0..10 {
-            for path in socket_paths(index) {
-                let Ok(stream) = UnixStream::connect(&path) else {
-                    continue;
-                };
-                let mut pipe = Pipe { stream };
-                let handshake = serde_json::json!({ "v": 1, "client_id": client_id }).to_string();
-                if pipe.write_frame(0, handshake.as_bytes()).is_err() {
-                    continue;
-                }
-                let Some((op, payload)) = pipe.read_frame(Duration::from_secs(2)) else {
-                    continue;
-                };
-                if op != 1 {
-                    continue;
-                }
-                if super::ready(&payload) {
-                    return Some(pipe);
-                }
-            }
-        }
-        None
-    }
 }
 
 #[cfg(not(any(windows, unix)))]
 mod imp {
-    use std::time::Duration;
-
     pub struct Pipe;
 
     impl Pipe {
-        pub fn write_frame(&mut self, _op: u32, _payload: &[u8]) -> Result<(), ()> {
+        pub fn write_all(&mut self, _data: &[u8]) -> Result<(), ()> {
             Err(())
         }
-        pub fn is_connected(&mut self) -> bool {
-            false
+        pub fn read_some(&mut self, _buf: &mut [u8]) -> Result<usize, ()> {
+            Err(())
         }
-        pub fn read_frame(&mut self, _timeout: Duration) -> Option<(u32, Vec<u8>)> {
-            None
-        }
-        pub fn drain_available(&mut self) {}
     }
 
-    pub fn connect_and_handshake(_client_id: &str) -> Option<Pipe> {
+    pub fn open(_index: usize) -> Option<Pipe> {
         None
     }
 }
@@ -905,15 +812,25 @@ mod tests {
     #[test]
     #[ignore = "briefly sets and clears a diagnostic activity in Discord desktop"]
     fn live_discord_application() {
-        let mut pipe = imp::connect_and_handshake(DEFAULT_CLIENT_ID).expect("Discord READY");
-        let mut nonce = 1;
+        let mut link = greet(DEFAULT_CLIENT_ID).expect("Discord READY");
+        let mut send = |activity: Option<&DiscordActivity>, nonce| {
+            let msg = set_activity_json(pid(), activity, None, nonce);
+            link.send(1, &msg).ok()?;
+            loop {
+                let (_, bytes) = link.next(Duration::from_secs(25)).ok()??;
+                let reply: Value = serde_json::from_slice(&bytes).ok()?;
+                if let Some(ok) = accepted(&reply, &msg) {
+                    return ok.then_some(reply);
+                }
+            }
+        };
         let mut activity = DiscordActivity::now("Moodify", "Rich Presence");
         activity.end_timestamp = activity.start_timestamp.map(|s| s + 60);
         activity.link = Some("https://open.spotify.com/".into());
-        let reply = send_activity(&mut pipe, pid(), Some(&activity), None, &mut nonce);
-        let cleared = send_activity(&mut pipe, pid(), None, None, &mut nonce);
+        let reply = send(Some(&activity), 1);
+        let cleared = send(None, 2);
         let data = &reply.expect("SET_ACTIVITY rejected")["data"];
-        assert!(cleared.is_ok(), "clear rejected");
+        assert!(cleared.is_some(), "clear rejected");
         assert_eq!(data["application_id"], DEFAULT_CLIENT_ID);
         assert_eq!(data["type"], 2);
         assert!(data["assets"]["large_image"].is_string());
@@ -924,6 +841,179 @@ mod tests {
         if let Some(urls) = data["metadata"].get("button_urls") {
             assert_eq!(urls, &json!([GITHUB_URL]));
         }
+    }
+
+    #[test]
+    #[ignore = "connects twice to Discord desktop, without showing anything; takes half a minute"]
+    fn live_discord_reconnect() {
+        for n in 1..=2 {
+            let start = Instant::now();
+            assert!(test_handshake(DEFAULT_CLIENT_ID), "no answer to connection {n}");
+            println!("connection {n} answered after {:.1?}", start.elapsed());
+        }
+    }
+
+    /// Stands in for Discord: waits for one connection at a time.
+    #[cfg(windows)]
+    mod fake {
+        use std::{ffi::c_void, fs::File, os::windows::io::FromRawHandle, ptr};
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateNamedPipeW(
+                name: *const u16,
+                open: u32,
+                mode: u32,
+                most: u32,
+                output: u32,
+                input: u32,
+                timeout: u32,
+                sa: *mut c_void,
+            ) -> *mut c_void;
+            fn ConnectNamedPipe(pipe: *mut c_void, overlapped: *mut c_void) -> i32;
+        }
+        pub struct Server(String);
+        impl Server {
+            pub fn new(name: &str) -> Self {
+                Self(format!(r"\\.\pipe\moodify-test-{name}-{}", std::process::id()))
+            }
+            pub fn path(&self) -> String {
+                self.0.clone()
+            }
+            pub fn accept(&self) -> File {
+                let name: Vec<u16> = self.0.encode_utf16().chain([0]).collect();
+                unsafe {
+                    // Both directions, bytes, any number of connections.
+                    let pipe =
+                        CreateNamedPipeW(name.as_ptr(), 3, 0, 255, 65536, 65536, 0, ptr::null_mut());
+                    ConnectNamedPipe(pipe, ptr::null_mut());
+                    File::from_raw_handle(pipe)
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    mod fake {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        pub struct Server(UnixListener, String);
+        impl Server {
+            pub fn new(name: &str) -> Self {
+                let path = std::env::temp_dir()
+                    .join(format!("moodify-test-{name}-{}", std::process::id()));
+                let _ = std::fs::remove_file(&path);
+                let path = path.to_string_lossy().into_owned();
+                Self(UnixListener::bind(&path).unwrap(), path)
+            }
+            pub fn path(&self) -> String {
+                self.1.clone()
+            }
+            pub fn accept(&self) -> UnixStream {
+                self.0.accept().unwrap().0
+            }
+        }
+    }
+
+    fn read(from: &mut impl std::io::Read) -> Option<(u32, Value)> {
+        let mut head = [0; 8];
+        from.read_exact(&mut head).ok()?;
+        let mut body = vec![0; u32::from_le_bytes(head[4..].try_into().unwrap()) as usize];
+        from.read_exact(&mut body).ok()?;
+        let op = u32::from_le_bytes(head[..4].try_into().unwrap());
+        Some((op, serde_json::from_slice(&body).unwrap()))
+    }
+    fn write(to: &mut impl std::io::Write, op: u32, v: Value) {
+        let body = v.to_string();
+        let mut frame = op.to_le_bytes().to_vec();
+        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(body.as_bytes());
+        // In two parts, as a pipe may deliver it.
+        let _ = to.write_all(&frame[..5]);
+        thread::sleep(Duration::from_millis(20));
+        let _ = to.write_all(&frame[5..]);
+    }
+    fn song(name: &str) -> DiscordActivity {
+        DiscordActivity::now(name, "Artist")
+    }
+    fn until(what: &str, seconds: u64, check: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(seconds);
+        while !check() {
+            assert!(Instant::now() < end, "{what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Discord takes its time to answer an app that was connected before, and
+    /// to accept the first song. Hanging up meanwhile kept the status away
+    /// until sharing was switched off and on.
+    #[test]
+    fn a_slow_discord_gets_the_newest_song() {
+        let server = fake::Server::new("slow");
+        let path = server.path();
+        let (tx, rx) = mpsc::channel();
+        let status = Arc::new(AtomicBool::new(false));
+        let presence = DiscordPresence { tx, connected: status.clone() };
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let log = seen.clone();
+        let host = thread::spawn(move || {
+            // The first connection: everything takes longer than two seconds.
+            let mut pipe = server.accept();
+            assert_eq!(read(&mut pipe).unwrap().1["client_id"], "42");
+            thread::sleep(Duration::from_millis(2600));
+            write(&mut pipe, 1, json!({"cmd": "DISPATCH", "evt": "READY"}));
+            let mut slow = true;
+            let mut shown = Vec::new();
+            while let Some((op, msg)) = read(&mut pipe) {
+                assert_eq!(op, 1);
+                let details = msg["args"]["activity"]["details"].clone();
+                shown.push((Instant::now(), details.clone()));
+                log.lock().unwrap().push(details.clone());
+                if std::mem::take(&mut slow) {
+                    thread::sleep(Duration::from_millis(2600));
+                }
+                let bad = details == "Refused";
+                let evt = if bad { json!("ERROR") } else { Value::Null };
+                write(&mut pipe, 1, json!({"cmd": "SET_ACTIVITY", "evt": evt, "nonce": msg["nonce"]}));
+                if details == "Restart" {
+                    break;
+                }
+            }
+            drop(pipe);
+            // Discord was started again.
+            let mut pipe = server.accept();
+            read(&mut pipe).unwrap();
+            write(&mut pipe, 1, json!({"cmd": "DISPATCH", "evt": "READY"}));
+            let again = read(&mut pipe).unwrap().1;
+            write(&mut pipe, 1, json!({"cmd": "SET_ACTIVITY", "nonce": again["nonce"]}));
+            let end = read(&mut pipe).unwrap().1;
+            (shown, again, end)
+        });
+        thread::spawn(move || {
+            run_loop("42".into(), None, rx, status, |n| (n == 0).then(|| imp::open_path(&path))?)
+        });
+        presence.set(song("First"));
+        thread::sleep(Duration::from_millis(300));
+        presence.set(song("Second"));
+        until("the first song was accepted", 12, || presence.connected());
+        assert_eq!(*seen.lock().unwrap(), ["Second"], "one connection, newest song");
+        // Refused: nothing is better than the song before.
+        presence.set(song("Refused"));
+        until("the refused song is taken away", 5, || seen.lock().unwrap().last() == Some(&Value::Null));
+        // Many changes at once stay within what Discord takes.
+        for n in 0..12 {
+            presence.set(song(&format!("Skip {n}")));
+            thread::sleep(Duration::from_millis(150));
+        }
+        until("the last song arrives", 8, || seen.lock().unwrap().last().is_some_and(|v| v == "Skip 11"));
+        presence.set(song("Restart"));
+        until("the end of the connection is noticed", 8, || !presence.connected());
+        until("the song is shown again", 12, || presence.connected());
+        drop(presence);
+        let (shown, again, end) = host.join().unwrap();
+        for w in shown.windows(UPDATES + 1) {
+            let took = w[UPDATES].0 - w[0].0;
+            assert!(took >= UPDATES_IN - Duration::from_millis(120), "{took:?}");
+        }
+        assert_eq!(again["args"]["activity"]["details"], "Restart");
+        assert!(end["args"]["activity"].is_null(), "taken away in the end");
     }
 
     #[test]

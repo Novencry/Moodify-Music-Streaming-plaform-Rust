@@ -26,6 +26,11 @@ pub fn exiting() -> bool {
     imp::exiting()
 }
 
+/// The next close ends the app instead of hiding it here.
+pub fn leave() {
+    imp::leave()
+}
+
 #[cfg(windows)]
 pub fn request_quit(hwnd: isize) {
     imp::request_quit(hwnd)
@@ -54,6 +59,7 @@ mod imp {
     pub fn exiting() -> bool {
         true
     }
+    pub fn leave() {}
     pub fn shutdown() {}
 }
 
@@ -365,6 +371,9 @@ mod imp {
     pub fn exiting() -> bool {
         EXITING.load(Ordering::Relaxed)
     }
+    pub fn leave() {
+        EXITING.store(true, Ordering::Relaxed)
+    }
     pub fn shutdown() {
         ACTIVE.store(false, Ordering::Relaxed);
     }
@@ -524,6 +533,9 @@ mod imp {
     }
     pub fn exiting() -> bool {
         EXITING.load(Ordering::Relaxed)
+    }
+    pub fn leave() {
+        EXITING.store(true, Ordering::Relaxed)
     }
     pub fn shutdown() {
         ACTIVE.store(false, Ordering::Relaxed);
@@ -798,6 +810,9 @@ mod imp {
 
     pub fn exiting() -> bool {
         EXITING.load(Ordering::Relaxed)
+    }
+    pub fn leave() {
+        EXITING.store(true, Ordering::Relaxed)
     }
 
     pub fn request_quit(raw: isize) {

@@ -44,6 +44,9 @@ pub struct Jobs {
     /// of erroring the whole page (Moodify sources still merge in).
     pub guest: bool,
 }
+/// A request for a song's video that stalls is given up after this long and
+/// tried again. Without a limit the video stayed away until the next song.
+const CANVAS_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 impl Jobs {
     pub fn send(&self, event: Event) {
         let _ = self.tx.send(event);
@@ -610,7 +613,16 @@ impl Jobs {
         let j = self.clone();
         tokio::spawn(async move {
             let pf = Pathfinder::new(j.api.clone());
-            let result = canvas::load_canvas(&pf, &u).await.map_err(|_| ());
+            let uri = u.clone();
+            // A task of its own: it may be renewing the sign-in, which must not
+            // be cut off half way. Only the waiting for it ends.
+            let ask = tokio::spawn(async move {
+                canvas::load_canvas(&pf, &uri).await.map_err(|_| ())
+            });
+            let result = match tokio::time::timeout(CANVAS_WAIT, ask).await {
+                Ok(Ok(answer)) => answer,
+                _ => Err(()),
+            };
             j.send(Event::Canvas(u, token, result));
         })
     }
@@ -627,7 +639,10 @@ impl Jobs {
             let movie = async {
                 let clip = match clip {
                     Some(clip) => clip,
-                    None => Arc::new(canvas::download_canvas(&j.api, &info).await.ok()?),
+                    None => {
+                        let load = canvas::download_canvas(&j.api, &info);
+                        Arc::new(tokio::time::timeout(CANVAS_WAIT, load).await.ok()?.ok()?)
+                    }
                 };
                 if clip.len() > 24 * 1024 * 1024 {
                     return None;

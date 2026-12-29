@@ -479,7 +479,7 @@ fn run_app() -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let _enter = rt.enter();
+    let enter = rt.enter();
     let app = Moodify {
         window: None,
         auth: Auth::Start("Sign in to listen on this device."),
@@ -491,7 +491,7 @@ fn run_app() -> Result<(), String> {
     };
     let result = run(
         Options {
-            title: "Moodify".into(),
+            title: instance::name(),
             icon: Some(chrome::app_icon()),
             size: (1340., 844.),
             min_size: (760., 540.),
@@ -500,6 +500,9 @@ fn run_app() -> Result<(), String> {
         app,
     );
     drop(instance);
+    // A download that is still running must not keep the program open.
+    drop(enter);
+    rt.shutdown_background();
     result
 }
 

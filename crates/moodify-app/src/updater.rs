@@ -1101,6 +1101,8 @@ impl Updater {
                 let mut staged = self.ready.take().unwrap();
                 match staged.install() {
                     Ok(()) => {
+                        // The new version waits for this one to end.
+                        tray::leave();
                         ctx.host_commands
                             .push(rust_glass::context::HostCommand::Close);
                     }
@@ -1459,5 +1461,57 @@ mod tests {
         assert_eq!(asset_name("0.2.0"), "Moodify-linux-x64.tar.gz");
         #[cfg(target_os = "macos")]
         assert!(asset_name("0.2.0").contains("0.2.0"));
+    }
+
+    /// Closing the window normally only hides it in the tray. After an update
+    /// the program has to end, or the new version never starts.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "renders the update window on a GPU"]
+    fn update_and_restart_ends_this_version() {
+        use rust_glass::{context::HostCommand, headless::Headless, input::Event as E};
+        let dir = std::env::temp_dir().join(format!("moodify-update-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let (stage, target) = (dir.join("new.update"), dir.join("Moodify.exe"));
+        fs::write(&stage, "new").unwrap();
+        fs::write(&target, "old").unwrap();
+        struct Sheet(Updater);
+        impl App for Sheet {
+            fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
+                self.0.show(ctx, true);
+            }
+        }
+        let mut updater = Updater::default();
+        updater.offer = Some(UpdateRelease {
+            version: "9.9.9".into(),
+            asset: String::new(),
+            url: String::new(),
+            size: 1,
+            sha256: String::new(),
+        });
+        updater.ready = Some(StagedUpdate {
+            install: StagedInstall::ReplaceExe {
+                stage,
+                target: target.clone(),
+                // Any program that ends by itself.
+                spawn: "where.exe".into(),
+                user_desktop: false,
+            },
+            cleanup: true,
+        });
+        let mut app = Sheet(updater);
+        let mut host = Headless::new(760, 540, 1.).unwrap();
+        host.settle(&mut app, 0.5);
+        assert!(!tray::exiting());
+        // The first button of the sheet in the middle of the window.
+        let button = vec2(380., 270. - 137. + 141.);
+        for event in [E::PointerMoved(button), E::PointerDown, E::PointerUp] {
+            host.step(&mut app, 0.04, &[event]);
+        }
+        assert_eq!(app.0.failed, None);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert!(tray::exiting(), "closing would only hide the old version");
+        assert!(host.ctx.host_commands.iter().any(|c| matches!(c, HostCommand::Close)));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

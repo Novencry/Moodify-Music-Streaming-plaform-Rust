@@ -668,8 +668,18 @@ impl Desk {
             self.player.set_auto_advance(!self.audio.auto_advance)
         }
         ui.enabled = enabled;
-        if self.setting_switch(ui, "Canvas in Now Playing", self.extra.canvas) {
-            self.extra.canvas ^= true
+        // Where it cannot work it is off, whatever is saved.
+        let blocked = self.no_canvas(ui.ctx);
+        let enabled = ui.enabled;
+        ui.enabled &= blocked.is_none();
+        let on = self.extra.canvas && blocked.is_none();
+        if self.setting_switch(ui, "Canvas in Now Playing and full screen", on) {
+            self.extra.canvas ^= true;
+            self.save();
+        }
+        ui.enabled = enabled;
+        if let Some(why) = blocked {
+            para(ui, why);
         }
         if self.setting_switch(ui, "Media keys", !self.extra.no_keys) {
             self.extra.no_keys ^= true
@@ -684,12 +694,20 @@ impl Desk {
                 },
             )
         }
-        if self.setting_switch(ui, "Spotify Connect (beta)", !self.extra.no_connect) {
+        // Without an account it cannot be on, whatever is saved.
+        let guest = self.jobs.guest;
+        let on = !self.extra.no_connect && !guest;
+        let enabled = ui.enabled;
+        ui.enabled &= !guest;
+        if self.setting_switch(ui, "Spotify Connect (beta)", on) {
             self.extra.no_connect ^= true;
             self.connect.enable(!self.extra.no_connect);
             self.save();
         }
-        if !self.extra.no_connect {
+        ui.enabled = enabled;
+        if guest {
+            para(ui, "Sign in with Spotify to use Connect.");
+        } else if on {
             para(ui, &self.connect.status());
             para(
                 ui,
@@ -754,28 +772,27 @@ impl Desk {
         heading(ui, "Discord Rich Presence");
         if self.setting_switch(ui, "Share listening activity", self.extra.discord) {
             self.extra.discord ^= true;
-            if self.extra.discord {
+            // The connection stays: Discord answers a new one only after a while.
+            if !self.extra.discord {
+                if let Some(p) = &self.presence {
+                    p.clear()
+                }
+            } else if self.presence.is_none() {
                 self.presence = discord::spawn()
-            } else if let Some(p) = self.presence.take() {
-                p.clear()
             }
             self.v.last_presence = None;
             self.save();
         }
         para(
             ui,
-            if let Some(p) = &self.presence {
-                if self.v.last_presence.is_none() {
-                    "Ready to share when you play music."
-                } else if p.connected() {
-                    "Discord accepted your listening activity."
-                } else {
-                    "Waiting for the Discord desktop app."
-                }
-            } else if self.extra.discord {
-                "Waiting for the Discord desktop app."
-            } else {
+            if !self.extra.discord {
                 "Sharing is off."
+            } else if self.presence.as_ref().is_some_and(|p| p.connected()) {
+                "Discord shows what you are listening to."
+            } else if self.v.last_presence.is_none() {
+                "Ready to share when you play music."
+            } else {
+                "Waiting for the Discord desktop app. It can take half a minute to answer."
             },
         );
         para(

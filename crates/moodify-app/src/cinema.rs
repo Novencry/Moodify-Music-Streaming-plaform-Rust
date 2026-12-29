@@ -1,5 +1,6 @@
-//! The fullscreen player: artwork and controls on the left, karaoke lyrics on
-//! the right. Layout, sizes and timings follow the Qt Moodify player.
+//! The fullscreen player: the song's video or cover, its title and the controls
+//! on the left, karaoke lyrics on the right. Layout, sizes and timings follow
+//! the Qt Moodify player.
 use super::*;
 use playback::active_line;
 use rust_glass::{context::Cursor, paint::Feather, text::TextLayout};
@@ -7,6 +8,8 @@ use std::rc::Rc;
 
 /// Controls and the mouse pointer hide after this long without movement.
 const IDLE: f64 = 2.6;
+/// A Canvas lower than this shows too little; the cover stays instead.
+const LOWEST_CANVAS: f32 = 240.;
 /// Shorter pauses between lines don't count as an instrumental break.
 const BREAK_MS: u64 = 3000;
 
@@ -232,6 +235,8 @@ fn wave(ui: &mut Ui, mid: Vec2, alpha: f32) {
 
 #[derive(Default)]
 pub struct Cinema {
+    /// The window is large enough for the song's video.
+    pub canvas_fits: bool,
     art: ImageSet,
     art_old: Option<ImageSet>,
     art_since: f64,
@@ -536,6 +541,29 @@ impl Desk {
             }
         }
         center(ui, a, "Moodify", 15., Weight::Semibold, Color::white(0.75));
+        // Between the artwork and the song's video, where there is one.
+        let on = self.extra.canvas;
+        let song = self.audio.now_playing.as_ref().map_or("", |t| &t.uri);
+        let offered = self.no_canvas(ui.ctx).is_none()
+            && song.starts_with("spotify:track:")
+            && self.v.cinema.canvas_fits
+            && (!on || self.has_canvas(song));
+        if offered {
+            let b = sub(a, a.width() - 32., 0., 32., 32.);
+            let (i, label) = if on {
+                (Icon::Music, "Show artwork")
+            } else {
+                (Icon::Photo, "Show Canvas")
+            };
+            if tile(ui, "canvas", b, 16., 0., i, 16., WHITE, label) && live {
+                self.extra.canvas = !on;
+                self.save()
+            }
+        }
+    }
+
+    fn has_canvas(&self, song: &str) -> bool {
+        self.extra.canvas && self.movie.available == Some(true) && self.movie.uri == song
     }
 
     fn cinema_music(
@@ -568,19 +596,52 @@ impl Desk {
             .min(screen.height() - 500.)
             .clamp(150., 400.)
             .min((a.height() - rest).max(72.));
+        // The song's video is taller than its cover; the rest moves down.
+        let tall = (a.height() - rest - 16.)
+            .min(screen.height() * 0.62)
+            .min(a.width() / film::SHAPE);
+        self.v.cinema.canvas_fits = tall >= LOWEST_CANVAS;
+        let video = self.v.cinema.canvas_fits
+            && !ui.ctx.software_renderer()
+            && self.has_canvas(&song.uri)
+            && self.movie.ready();
+        let film = ui
+            .ctx
+            .animate_bool(ui.make_id("film"), video, Tuning::new(0.44, 0.94))
+            .clamp(0., 1.);
+        let height = side + (tall - side).max(0.) * film;
         let mid = a.center().x;
-        let mut y = a.top() + ((a.height() - rest - side) * 0.5).max(0.);
+        let mut y = a.top() + ((a.height() - rest - height) * 0.5).max(0.);
+        // Without the controls, the song alone is centred from top to bottom.
+        let alone = height + 32. + title.size.y + 10. + 28.;
+        y += (screen.center().y - alone * 0.5 - y) * (1. - chrome);
 
+        let place = vec2(mid, y + height * 0.5);
+        if film < 1. {
+            ui.opacity = show * (1. - film);
+            let art = Rect::from_center_size(place, Vec2::splat(side * (1. - 0.24 * film)));
+            ui.painter().shadow(
+                art.translate(vec2(0., 10.)),
+                16.,
+                48.,
+                Color::black(0.59),
+            );
+            self.cover(ui, art, &song.art, false, Icon::Music);
+        }
+        if video {
+            ui.opacity = show * film;
+            let v = Rect::from_center_size(place, vec2(height * film::SHAPE, height));
+            ui.painter().shadow(
+                v.translate(vec2(0., 10.)),
+                30.,
+                48.,
+                Color::black(0.59),
+            );
+            self.movie.draw(ui, v, audio.is_playing());
+            ui.painter().stroke(v, 30., 1., Color::white(0.2));
+        }
         ui.opacity = show;
-        let art = rect(mid - side * 0.5, y, side, side);
-        ui.painter().shadow(
-            art.translate(vec2(0., 10.)),
-            16.,
-            48.,
-            Color::black(0.59),
-        );
-        self.cover(ui, art, &song.art, false, Icon::Music);
-        y += side + 32.;
+        y += height + 32.;
         ui.painter()
             .text(vec2(mid - title.size.x * 0.5, y), &title, WHITE);
         y += title.size.y + 10.;

@@ -1,5 +1,5 @@
 use super::*;
-fn extras_path() -> PathBuf {
+pub fn extras_path() -> PathBuf {
     user_data::data_dir().join("interface.json")
 }
 
@@ -1077,8 +1077,11 @@ impl Desk {
                     .as_millis() as i64
                     - a.position_ms as i64
             };
+            // A loading song stands still: not a new start every second.
             if self.v.last_presence.as_ref().is_some_and(|(u, paused, s)| {
-                *u == t.uri && *paused == a.paused && (s - stamp).abs() < 1100
+                *u == t.uri
+                    && *paused == a.paused
+                    && (a.audio_loading || (s - stamp).abs() < 1100)
             }) {
                 return;
             }
@@ -1600,7 +1603,20 @@ impl Desk {
         };
         ctx.request_repaint_after(Duration::from_millis(delay))
     }
+    /// Why no song can show its video here, if that is so.
+    pub fn no_canvas(&self, ctx: &Context) -> Option<&'static str> {
+        if !cfg!(windows) {
+            Some("Canvas is available on Windows only.")
+        } else if ctx.software_renderer() {
+            Some("Canvas needs a graphics card.")
+        } else if self.jobs.guest {
+            Some("Sign in with Spotify to see Canvas.")
+        } else {
+            None
+        }
+    }
     fn sync_canvas(&mut self, ctx: &mut Context) {
+        let able = self.no_canvas(ctx).is_none();
         let uri = self
             .audio
             .now_playing
@@ -1610,12 +1626,22 @@ impl Desk {
         if uri != self.movie.uri {
             self.movie.clear(ctx);
             self.movie.uri = uri.to_owned();
-            if !cfg!(windows) || !uri.starts_with("spotify:track:") {
+            if !able || !uri.starts_with("spotify:track:") {
                 self.movie.available = Some(false);
             }
         }
-        let can_canvas =
-            cfg!(windows) && uri.starts_with("spotify:track:") && !ctx.software_renderer();
+        let can_canvas = able && uri.starts_with("spotify:track:");
+        // Switching it on again starts over where it did not work.
+        if can_canvas
+            && !self.extra.canvas
+            && self.movie.available != Some(true)
+            && (self.movie.available.is_some()
+                || self.movie.meta_task.is_some()
+                || self.movie.meta_failures > 0)
+        {
+            self.movie.clear(ctx);
+            self.movie.uri = uri.to_owned();
+        }
         let panel = (self.v.pane == Pane::Details || self.v.expanded)
             && !ctx.software_renderer() && !uri.is_empty();
         // Look up Canvas metadata as soon as a track starts, so opening Now Playing does not
@@ -1630,7 +1656,9 @@ impl Desk {
             let token = self.movie.next_token();
             self.movie.meta_task = Some(self.jobs.canvas_meta(uri.to_owned(), token));
         }
-        let visible = panel && (self.v.pane == Pane::Details || self.v.stage.mode == 0);
+        let cinema = self.in_cinema() && !ctx.software_renderer() && !uri.is_empty();
+        let visible =
+            cinema || panel && (self.v.pane == Pane::Details || self.v.stage.mode == 0);
         if !visible || !self.extra.canvas {
             // Let the closing animation finish and avoid decoding again on a quick reopen.
             if !self.extra.canvas || ctx.time - self.movie.last_visible > 1. {
@@ -1655,9 +1683,14 @@ impl Desk {
         let Some(w) = win else { return };
         if self.extra.no_keys {
             self.media = None;
-            self.v.media_tried = false
-        } else if !self.v.media_tried {
-            self.v.media_tried = true;
+            self.v.media_tries = 0
+        } else if self.media.is_none()
+            && self.v.media_tries < 4
+            && self.v.media_at.is_none_or(|at| self.v.media_tries == 0 || at.elapsed().as_secs() >= 5)
+        {
+            // Windows may not be ready for it right after signing in.
+            self.v.media_tries += 1;
+            self.v.media_at = Some(std::time::Instant::now());
             self.media = media::Media::start(w, &self.player)
         }
         if let Some(m) = &mut self.media {

@@ -11,8 +11,21 @@ pub enum Start {
     Existing,
 }
 
+/// The title of the player's window, by which another copy finds it. Tests of
+/// the whole program use a name of their own beside the user's player.
+pub fn name() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(test) = std::env::var("MOODIFY_TEST_INSTANCE") {
+        return format!("Moodify {test}");
+    }
+    "Moodify".into()
+}
+
 pub fn acquire(handoff: bool) -> Start {
-    let deadline = Instant::now() + Duration::from_secs(if handoff { 15 } else { 4 });
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(if handoff { 15 } else { 4 });
+    #[cfg(windows)]
+    let mut asked = false;
     let mut last_focus = None;
     loop {
         if let Some(guard) = imp::try_acquire() {
@@ -25,6 +38,14 @@ pub fn acquire(handoff: bool) -> Start {
             if imp::focus_existing() {
                 return Start::Existing;
             }
+        }
+        // Up to 3.0.1 the old version hid in the tray after an update instead
+        // of ending, and the new one gave up.
+        #[cfg(windows)]
+        if handoff && !asked && start.elapsed() >= Duration::from_secs(3) {
+            asked = true;
+            let _ = imp::close_running(None);
+            continue;
         }
         if Instant::now() >= deadline {
             return Start::Existing;
@@ -61,8 +82,6 @@ mod imp {
         },
     };
 
-    const MUTEX: &str = "Local\\Moodify.Player.v1";
-
     pub struct Guard(Option<HANDLE>);
 
     impl Drop for Guard {
@@ -76,7 +95,7 @@ mod imp {
     }
 
     pub fn try_acquire() -> Option<Guard> {
-        let name = HSTRING::from(MUTEX);
+        let name = HSTRING::from(format!("Local\\{}.Player.v1", name()));
         unsafe {
             match CreateMutexW(None, false, &name) {
                 Ok(handle) => {
@@ -93,6 +112,7 @@ mod imp {
     }
 
     struct Search {
+        title: String,
         visible: bool,
         found: Vec<HWND>,
     }
@@ -105,7 +125,7 @@ mod imp {
         let mut text = [0u16; 64];
         let len = GetWindowTextW(hwnd, &mut text);
         if len > 0
-            && String::from_utf16_lossy(&text[..len as usize]) == "Moodify"
+            && String::from_utf16_lossy(&text[..len as usize]) == search.title
             && !search.found.contains(&hwnd)
         {
             search.found.push(hwnd);
@@ -115,6 +135,7 @@ mod imp {
 
     fn player_windows(visible: bool) -> Vec<HWND> {
         let mut search = Search {
+            title: name(),
             visible,
             found: Vec::new(),
         };
@@ -200,6 +221,13 @@ mod imp {
             .to_ascii_lowercase()
     }
 
+    /// An update renames the running program to `Moodify.exe.….previous`.
+    fn is_player(program: &Path) -> bool {
+        program
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with("moodify"))
+    }
+
     /// Closes running Moodify windows gracefully so they save playback first.
     /// `target` limits the gesture to processes started from that executable.
     pub fn close_running(target: Option<&Path>) -> Result<usize, String> {
@@ -211,10 +239,13 @@ mod imp {
             if pid == 0 || pid == own || selected.contains(&pid) {
                 continue;
             }
-            if let Some(target) = target {
-                if !process_path(pid).is_some_and(|path| normalized(&path) == normalized(target)) {
-                    continue;
-                }
+            // A folder called Moodify has a window with this title as well.
+            let ours = process_path(pid).is_some_and(|path| match target {
+                Some(target) => normalized(&path) == normalized(target),
+                None => is_player(&path),
+            });
+            if !ours {
+                continue;
             }
             selected.push(pid);
         }
@@ -276,6 +307,20 @@ mod imp {
             Err("Couldn’t close the open Moodify window.".into())
         } else {
             Ok(selected.len())
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn only_the_player_is_closed() {
+        for (program, ours) in [
+            (r"C:\Programs\Moodify\Moodify.exe", true),
+            (r"C:\Programs\Moodify\Moodify.exe.18b2.previous", true),
+            (r"D:\moodify\moodify.exe", true),
+            (r"C:\Windows\explorer.exe", false),
+            (r"C:\Moodify\chrome.exe", false),
+        ] {
+            assert_eq!(is_player(Path::new(program)), ours, "{program}");
         }
     }
 }

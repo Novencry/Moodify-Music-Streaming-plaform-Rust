@@ -253,11 +253,13 @@ impl Desk {
                 match n {
                     0 => {
                         self.extra.canvas = false;
+                        self.save();
                         self.show_mode(0, ui.ctx.time);
                         scroll_to(ui, "now", vec2(0., 0.));
                     }
                     1 => {
                         self.extra.canvas = true;
+                        self.save();
                         self.show_mode(0, ui.ctx.time);
                         scroll_to(ui, "now", vec2(0., 0.));
                     }
